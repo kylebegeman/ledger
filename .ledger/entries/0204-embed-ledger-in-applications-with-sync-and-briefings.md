@@ -51,8 +51,8 @@ decisions:
 
 ## Summary
 
-`@kylebegeman/ledger/engine`, `/capture`, `/sync`, and `/context` let an
-application keep a project's history itself, without a repository. Activity,
+`@kylebegeman/ledger/engine`, `/capture`, `/sync`, `/context`, and
+`/repository` let an application keep a project's history itself. Activity,
 receipts, and knowledge are separate levels over an append-only event log with
 SQLite, file, and memory stores.
 
@@ -88,10 +88,12 @@ and the rejected alternatives.
 ### Package entry points
 
 - Files: `package.json`
-- Changed: Four subpath exports.
+- Changed: Five subpath exports.
 - Anchor: `./engine`
 - On conflict: Keep the entry points free of assets, `import.meta`, the
-  renderer, and MCP.
+  renderer, and MCP, and keep YAML in `/repository` alone. Checking a bundle's
+  metadata missed that the engine loaded a CommonJS parser that an ES module
+  bundle cannot run, so the test runs every bundle.
 
 ### Docs
 

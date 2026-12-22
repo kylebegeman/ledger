@@ -52,7 +52,7 @@ Ledger gains an embedded form beside the repository form.
    client or server for it.
 5. Nothing in it calls a model. Consolidation is deterministic.
 6. An agent cannot confirm its own claim without evidence a tool observed.
-7. It ships as four subpath exports that a host can bundle, with no new
+7. It ships as subpath exports that a host can bundle, with no new
    production dependency.
 
 Rejected:

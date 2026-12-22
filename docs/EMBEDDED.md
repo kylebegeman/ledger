@@ -24,13 +24,16 @@ ordinary Markdown records.
 
 | Import | Contents |
 | --- | --- |
-| `@kylebegeman/ledger/engine` | `openLedger`, the stores, retention, and Markdown import and export |
+| `@kylebegeman/ledger/engine` | `openLedger`, the stores, and retention |
 | `@kylebegeman/ledger/capture` | `LedgerRecorder`, consolidation, Git recovery, redaction, and the capture policy |
 | `@kylebegeman/ledger/sync` | `syncLedger`, `createSyncHost`, pages, and bundles |
 | `@kylebegeman/ledger/context` | briefings, handoffs, reviews, changelogs, and investigations |
+| `@kylebegeman/ledger/repository` | `importRepository` and `exportRepository` |
 
 They load no assets and read nothing relative to their own files, so a host can
 bundle them into a single file. They use Node 22 or newer and no native addons.
+`/repository` also needs the `yaml` package, which is CommonJS on Node. Bundling
+it into an ES module needs a bundler that supplies `require`.
 
 ```ts
 import { openLedger, openSqliteStore } from "@kylebegeman/ledger/engine";
