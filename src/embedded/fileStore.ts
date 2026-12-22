@@ -117,17 +117,20 @@ class FileLedgerStore extends MemoryLedgerStore {
     return { generation: this.states, clean: true };
   }
 
-  /** Rewrites that never finished. They can hold text that was erased since. */
+  /** What killed processes left: rewrites that never finished, which can hold text that was erased since, and names for a lock. */
   private leftovers(): readonly string[] {
     const prefix = `${path.basename(this.file)}.`;
     return readdirSync(path.dirname(this.file))
-      .filter((name) => name.startsWith(prefix) && /^\d+\.tmp$/.test(name.slice(prefix.length)))
+      .filter((name) => {
+        const [, rewrite, waiter] = (name.startsWith(prefix) && /^(?:(\d+\.tmp)|lock\.(\d+)-\d+)$/.exec(name.slice(prefix.length))) || [];
+        return rewrite !== undefined || (waiter !== undefined && !isRunning(Number(waiter)));
+      })
       .map((name) => path.join(path.dirname(this.file), name));
   }
 
   /** Whoever writes one holds the lock, so with the lock in hand they are all abandoned. */
   private removeLeftovers(): void {
-    for (const file of this.leftovers()) unlinkSync(file);
+    for (const file of this.leftovers()) removeQuietly(file);
   }
 
   private remember(size: number, { ino, mtimeMs } = statSync(this.file)): void {
@@ -223,20 +226,13 @@ class FileLedgerStore extends MemoryLedgerStore {
     const lock = `${this.file}.lock`;
     const owner = `${process.pid}:${threadId}`;
     const deadline = Date.now() + 5_000;
-    for (;;) {
-      try {
-        writeFileSync(lock, owner, { flag: "wx", mode: 0o600 });
-        break;
-      } catch (error) {
-        const code = (error as NodeJS.ErrnoException).code;
-        // Windows reports a lock file that is being deleted as a permission error.
-        if (code !== "EEXIST" && code !== "EPERM") throw error;
-        if (breakAbandonedLock(lock, owner)) continue;
-        if (Date.now() > deadline) {
-          throw new LedgerError("workspace-write-locked", `Another process is writing ${this.file}`, { path: this.file });
-        }
-        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+    while (!takeLock(lock, owner)) {
+      if (breakAbandonedLock(lock, owner)) continue;
+      if (Date.now() > deadline) {
+        throw new LedgerError("workspace-write-locked", `Another process is writing ${this.file}`, { path: this.file });
       }
+      // Asking often and at uneven times keeps a process that writes all the time from always getting it first.
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1 + Math.random() * 9);
     }
     try {
       run();
@@ -254,15 +250,42 @@ function writeFully(handle: number, content: Uint8Array, position: number): void
   }
 }
 
-/** A process that dies between creating its lock and naming itself leaves an empty one. */
-const unnamedLockMs = 10_000;
+const waitingName = (lock: string, owner: string): string => `${lock}.${owner.replace(":", "-")}`;
+
+/** Create the lock with its owner's name in it, unless someone has it. */
+function takeLock(lock: string, owner: string): boolean {
+  const named = waitingName(lock, owner);
+  try {
+    // A link appears whole. A file that is created and then written is empty for a moment, and a process can die in it.
+    writeFileSync(named, owner, { mode: 0o600 });
+    linkSync(named, lock);
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "EEXIST") return false;
+  } finally {
+    removeQuietly(named);
+  }
+  try {
+    // Some file systems have no links.
+    writeFileSync(lock, owner, { flag: "wx", mode: 0o600 });
+    return true;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    // Windows reports a lock file that is being deleted as a permission error.
+    if (code === "EEXIST" || code === "EPERM") return false;
+    throw error;
+  }
+}
+
+/** A lock without a name is from a process that died before it wrote one. That takes no time, so this is shorter than anyone waits. */
+const unnamedLockMs = 3_000;
 
 /** Remove a lock whose holder is gone. Only one waiter can take it, by renaming it first. */
 function breakAbandonedLock(lock: string, owner: string): boolean {
   try {
     const seen = readFileSync(lock, "utf8");
     if (!isAbandoned(lock, seen, owner)) return false;
-    const taken = `${lock}.${owner.replace(":", "-")}`;
+    const taken = waitingName(lock, owner);
     renameSync(lock, taken);
     const live = readFileSync(taken, "utf8") !== seen;
     // Another waiter replaced the lock in between, so this one belongs to a live writer.
@@ -279,12 +302,15 @@ function isAbandoned(lock: string, content: string, owner: string): boolean {
   if (content === owner) return true;
   const pid = Number(content.split(":")[0]);
   if (!content || !Number.isInteger(pid) || pid <= 0) return Date.now() - statSync(lock).mtimeMs > unnamedLockMs;
-  if (pid === process.pid) return false;
+  return pid !== process.pid && !isRunning(pid);
+}
+
+function isRunning(pid: number): boolean {
   try {
     process.kill(pid, 0);
-    return false;
+    return true;
   } catch (error) {
-    return (error as NodeJS.ErrnoException).code === "ESRCH";
+    return (error as NodeJS.ErrnoException).code !== "ESRCH";
   }
 }
 

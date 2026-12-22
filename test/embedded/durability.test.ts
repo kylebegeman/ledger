@@ -144,6 +144,28 @@ describe("copies that parted ways", () => {
     expect(await digest(client)).toBe(await digest(host));
   });
 
+  it("do not call an event refused when another process brought it at the same moment", async () => {
+    const host = await openTestLedger();
+    const client = await openTestLedger({ numbering: false });
+    await host.append([{ activity: edit(["theirs"]) }]);
+    await syncLedger(client, localTransport(host));
+    const missing = (await eventsOf(host)).map((event) => event.id);
+    const page = await readPage(host);
+    await client.transact(() => client.commit({ drop: missing }));
+    await client.append([{ activity: edit(["mine"]) }]);
+    const direct = localTransport(host);
+    const report = await syncLedger(client, {
+      ...direct,
+      // Each answer about particular events arrives just after someone else stored them.
+      async pull(request) {
+        if (request.ids) await applyPage(client, page);
+        return direct.pull(request);
+      },
+    });
+    expect(report).toMatchObject({ complete: true, rejected: [] });
+    expect(await digest(client)).toBe(await digest(host));
+  });
+
   it("say so when the host changes faster than they can follow", async () => {
     const host = await openTestLedger();
     const client = await openTestLedger({ numbering: false });
@@ -534,7 +556,10 @@ describe("the file store under stress", () => {
     await writeFile(`${file}.lock`, "");
     await utimes(`${file}.lock`, new Date(0), new Date(0));
     await ledger.append([{ activity: edit(["src/a.ts"]) }]);
-    await expect(stat(`${file}.lock`)).rejects.toMatchObject({ code: "ENOENT" });
+    // A process that died while it waited left its name behind. One that is still there keeps it.
+    for (const name of ["999999999-0", `${process.pid}-7`]) await writeFile(`${file}.lock.${name}`, "");
+    await openTestLedger({ store: openFileStore({ path: file }) });
+    expect((await readdir(path.dirname(file))).sort()).toEqual(["ledger.jsonl", `ledger.jsonl.lock.${process.pid}-7`]);
   });
 
   it("goes on counting where it was after the file is rewritten", async () => {
