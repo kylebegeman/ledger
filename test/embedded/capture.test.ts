@@ -173,6 +173,15 @@ describe("consolidation", () => {
     expect(open?.fields.files).toContain("src/b.ts");
   });
 
+  it("points to the commit it describes, even when nobody saw the edits", async () => {
+    const time = new TestTime();
+    const ledger = await openTestLedger({ now: time.now });
+    await session(ledger, time, "run-1").commit("6".repeat(40), "Change a", ["src/a.ts"]);
+    const [receipt] = await consolidateSession(ledger, { session: "session-1" });
+    const seen = await Promise.all((receipt?.fields.summary?.[0]?.evidence ?? []).map((id) => ledger.activityById(id)));
+    expect(seen.map((item) => item?.activity.commit?.sha)).toEqual(["6".repeat(40)]);
+  });
+
   it("gives a commit the edits of its own second, since Git drops the rest of the time", async () => {
     const ledger = await openTestLedger();
     const recorder = new LedgerRecorder(ledger, { origin: { ...agent, branch: "main" } });
