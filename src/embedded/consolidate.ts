@@ -1053,7 +1053,9 @@ class SessionView {
     const matches = this.pullRequests.filter(({ branch }) => branch !== undefined && branches.has(branch) && !this.landedBranches.includes(branch));
     const contains = ({ branch, head, closedAt = Infinity }: PullRequestStep): boolean | undefined => {
       const last = head ?? this.timeline.items.filter(({ activity }, index) => index < closedAt && activity.type === "commit" && activity.origin.branch === branch).at(-1)?.activity.commit?.sha;
-      return last === undefined ? undefined : this.timeline.leadsTo(commit.activity.commit?.sha ?? "", last);
+      if (last === undefined) return undefined;
+      // Even when nobody knows what it was built on, one that was made after the last one pushed is not in there.
+      return this.timeline.leadsTo(commit.activity.commit?.sha ?? "", last) ?? (position > this.timeline.madeAt(last) ? false : undefined);
     };
     const open = matches.filter((step) => !step.merged);
     const merged = matches.filter((step) => step.merged && contains(step));

@@ -1380,6 +1380,15 @@ describe("consolidation", () => {
     expect(await landed()).toEqual([]);
   });
 
+  it("leaves out what was committed after the last push, also when no commit says what it was built on", async () => {
+    const time = new TestTime();
+    const ledger = await openTestLedger({ now: time.now });
+    const work = session(ledger, time, "run-1");
+    for (const digit of ["1", "2", "3"]) await work.commit(digit.repeat(40), digit, [`src/${digit}.ts`]);
+    await work.recorder.pullRequest({ url: "https://example.com/pull/1", state: "merged", branch: "feature", base: "main", head: "2".repeat(40) });
+    expect(await shown(ledger)).toEqual([["1", "landed", "1", ""], ["2", "landed", "2", ""], ["3", "completed", "3", ""]]);
+  });
+
   it("does not take the commit that merging made for work", async () => {
     const time = new TestTime();
     const ledger = await openTestLedger({ now: time.now });
