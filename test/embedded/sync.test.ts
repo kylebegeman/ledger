@@ -153,6 +153,18 @@ describe("sync", () => {
     }
   });
 
+  it("keeps a link one person added while another removed a different one", async () => {
+    const one = await openTestLedger();
+    const two = await openTestLedger();
+    const [record, first, second] = [await one.addReceipt(receipt("Work")), await one.addReceipt(receipt("First")), await one.addReceipt(receipt("Second"))];
+    await one.revise(record.id, { relations: [{ type: "related", target: first.id }] }, { origin: human });
+    await applyPage(two, await readPage(one));
+    await one.revise(record.id, { relations: [] }, { origin: human });
+    await two.update(record.id, async ({ fields }) => ({ relations: [...(fields.relations ?? []), { type: "fixes", target: second.id }] }), { origin: agent });
+    await applyPage(one, await readPage(two));
+    expect((await one.record(record.id))?.fields.relations).toEqual([{ type: "fixes", target: second.id }]);
+  });
+
   it("shares settings, and lets the later of two concurrent choices win", async () => {
     const time = new TestTime();
     const host = await openTestLedger({ now: time.now });
