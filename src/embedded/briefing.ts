@@ -356,7 +356,7 @@ export async function reconstructAt(ledger: Ledger, at: string): Promise<LedgerS
   const folded = new Map<string, FoldedRecord>();
   const judges = new Map<string, readonly FoldedRecord[]>();
   for (const id of [...subjects].sort()) {
-    const record = foldRecord(id, (await ledger.store.about(id)).filter((event) => event.at <= moment));
+    const record = foldRecord(id, (await ledger.store.named(id)).filter((event) => event.at <= moment));
     if (!record) continue;
     folded.set(id, record);
     for (const target of new Set(record.relations.map(({ relation }) => relation.target))) judges.set(target, [...(judges.get(target) ?? []), record]);

@@ -1,16 +1,18 @@
 import { LedgerError } from "../machine.js";
-import { compareText, linkAfter } from "./identity.js";
-import type { LedgerEvent, LedgerHeads, LedgerWithheldRange } from "./model.js";
+import { compareEvents, compareText } from "./identity.js";
+import type { LedgerEvent } from "./model.js";
 import {
+  addId,
+  blobName,
+  emptySum,
+  entryPart,
   eventBlobs,
-  eventParents,
-  eventSubject,
-  mergeRanges,
-  rangeLink,
-  sliceRange,
+  eventNames,
   storeConflict,
-  withheldAt,
   type LedgerCompactOptions,
+  type LedgerCompactResult,
+  type LedgerEntry,
+  type LedgerEntryState,
   type LedgerFindQuery,
   type LedgerIndexRow,
   type LedgerIndexScope,
@@ -18,6 +20,7 @@ import {
   type LedgerStoreBatch,
   type LedgerStoredBlob,
   type LedgerStoreStats,
+  type LedgerSum,
   type LedgerTermCount,
 } from "./store.js";
 
@@ -32,17 +35,15 @@ export class MemoryLedgerStore implements LedgerStore {
   readonly durableIndex: boolean = true;
 
   protected readonly metadata = new Map<string, string>();
-  protected readonly last = new Map<string, number>();
-  protected readonly log = new Map<string, Map<number, LedgerEvent>>();
+  /** By id, in the order of their positions, since an entry that changes is put back at the end. */
+  protected readonly log = new Map<string, LedgerEntry>();
   protected readonly blobData = new Map<string, StoredBlob>();
-  protected ranges: readonly LedgerWithheldRange[] = [];
-
+  protected position = 0;
   protected commits = 0;
 
-  private readonly byId = new Map<string, LedgerEvent>();
-  private readonly subjects = new Map<string, Set<string>>();
-  private readonly blobRefs = new Map<string, Set<string>>();
-  private readonly links = new Map<string, Set<string>>();
+  private readonly names = new Map<string, Set<string>>();
+  /** Ids in each part, and what they add up to. */
+  private readonly members = new Map<string, { sum: LedgerSum; readonly ids: Set<string> }>();
   private readonly index: Readonly<Record<LedgerIndexScope, Map<string, LedgerIndexRow>>> = {
     activity: new Map(),
     record: new Map(),
@@ -56,46 +57,49 @@ export class MemoryLedgerStore implements LedgerStore {
     return this.metadata.get(key);
   }
 
-  async heads(): Promise<LedgerHeads> {
-    const heads = [...this.last].sort(([left], [right]) => compareText(left, right));
-    return Object.fromEntries(heads.map(([replica, seq]) => [replica, { seq, link: this.linkOf(replica, seq) ?? "" }]));
-  }
-
-  async linkAt(replica: string, seq: number): Promise<string | undefined> {
-    return this.linkOf(replica, seq);
-  }
-
   async event(id: string): Promise<LedgerEvent | undefined> {
-    return this.byId.get(id);
+    return this.log.get(id)?.event;
   }
 
-  async events(replica: string, after: number, limit: number): Promise<readonly LedgerEvent[]> {
-    const events = this.log.get(replica);
-    const head = this.last.get(replica) ?? 0;
-    const found: LedgerEvent[] = [];
-    if (!events) return found;
-    for (let seq = after + 1; seq <= head && found.length < limit; seq += 1) {
-      const event = events.get(seq);
-      if (event) found.push(event);
+  async known(ids: readonly string[]): Promise<ReadonlyMap<string, LedgerEntryState>> {
+    return new Map(
+      ids.flatMap((id) => {
+        const entry = this.log.get(id);
+        return entry ? [[id, entry.event ? "held" : "erased"] as const] : [];
+      }),
+    );
+  }
+
+  async entries(after: number, limit: number): Promise<readonly LedgerEntry[]> {
+    const found: LedgerEntry[] = [];
+    if (after >= this.position) return found;
+    for (const entry of this.log.values()) {
+      if (found.length >= limit) break;
+      if (entry.position > after) found.push(entry);
     }
     return found;
   }
 
-  async about(subject: string): Promise<readonly LedgerEvent[]> {
-    return this.read(this.subjects.get(subject));
+  async last(): Promise<number> {
+    return this.position;
   }
 
-  async children(event: string): Promise<readonly LedgerEvent[]> {
-    return this.read(this.links.get(event));
+  async named(name: string, limit = Infinity): Promise<readonly LedgerEvent[]> {
+    const events = [...(this.names.get(name) ?? [])].flatMap((id) => this.log.get(id)?.event ?? []).sort(compareEvents);
+    return limit === Infinity ? events : events.slice(0, limit);
   }
 
-  async withheld(replica?: string): Promise<readonly LedgerWithheldRange[]> {
-    return replica === undefined ? this.ranges : this.ranges.filter((range) => range.replica === replica);
+  async parts(): Promise<ReadonlyMap<string, LedgerSum>> {
+    return new Map([...this.members].map(([part, { sum }]) => [part, sum] as const).sort(([left], [right]) => compareText(left, right)));
   }
 
-  async erased(ids: readonly string[]): Promise<ReadonlySet<string>> {
-    const wanted = new Set(ids);
-    return new Set(this.ranges.flatMap((range) => (range.ids ?? []).filter((id) => wanted.has(id))));
+  async idsIn(part: string, bounds: { readonly from?: string; readonly before?: string } = {}): Promise<readonly string[]> {
+    const { from = "", before = "~" } = bounds;
+    return [...(this.members.get(part)?.ids ?? [])]
+      .map((id) => ({ id, clock: this.log.get(id)?.event?.clock ?? "" }))
+      .filter(({ clock }) => clock >= from && clock < before)
+      .sort(compareEvents)
+      .map(({ id }) => id);
   }
 
   async find(query: LedgerFindQuery): Promise<readonly LedgerIndexRow[]> {
@@ -136,7 +140,7 @@ export class MemoryLedgerStore implements LedgerStore {
         hash,
         bytes: blob.data.byteLength,
         clock: blob.clock,
-        referenced: (this.blobRefs.get(hash)?.size ?? 0) > 0,
+        referenced: (this.names.get(blobName(hash))?.size ?? 0) > 0,
       }))
       .sort((left, right) => compareText(left.clock, right.clock) || compareText(left.hash, right.hash));
   }
@@ -144,14 +148,16 @@ export class MemoryLedgerStore implements LedgerStore {
   async stats(): Promise<LedgerStoreStats> {
     let events = 0;
     let bytes = 0;
-    for (const replica of this.log.values()) {
-      events += replica.size;
-      for (const event of replica.values()) bytes += JSON.stringify(event).length;
+    for (const { event } of this.log.values()) {
+      if (!event) continue;
+      events += 1;
+      bytes += JSON.stringify(event).length;
     }
     const blobBytes = [...this.blobData.values()].reduce((sum, blob) => sum + blob.data.byteLength, 0);
     return {
       bytes: bytes + blobBytes,
       events,
+      erased: this.log.size - events,
       activity: this.index.activity.size,
       records: this.index.record.size,
       blobs: this.blobData.size,
@@ -166,8 +172,8 @@ export class MemoryLedgerStore implements LedgerStore {
     return this.commits;
   }
 
-  async compact({ generation }: LedgerCompactOptions): Promise<number> {
-    return generation;
+  async compact({ generation }: LedgerCompactOptions): Promise<LedgerCompactResult> {
+    return { generation, clean: true };
   }
 
   async close(): Promise<void> {}
@@ -175,36 +181,23 @@ export class MemoryLedgerStore implements LedgerStore {
   /** Fail before anything changes, so a rejected batch leaves no trace. */
   protected check(batch: LedgerStoreBatch): void {
     if (batch.generation !== this.commits) throw storeConflict();
-    for (const { id, replica, seq } of batch.events ?? []) {
-      const emptied = (event: LedgerEvent | undefined): boolean =>
-        !event || (batch.truncate ?? []).some((cut) => event.replica === cut.replica && event.seq >= cut.from);
-      if (!emptied(this.log.get(replica)?.get(seq)) || !emptied(this.byId.get(id))) {
-        throw new LedgerError("integrity-baseline-invalid", `${id} is already stored`);
-      }
+    for (const { id } of batch.events ?? []) {
+      if (this.log.has(id)) throw new LedgerError("integrity-baseline-invalid", `${id} is already stored`);
     }
   }
 
   protected apply(batch: Omit<LedgerStoreBatch, "generation">): void {
-    for (const cut of batch.truncate ?? []) this.truncate(cut.replica, cut.from);
-    for (const event of batch.events ?? []) {
-      let events = this.log.get(event.replica);
-      if (!events) this.log.set(event.replica, (events = new Map()));
-      events.set(event.seq, event);
-      this.advance(event.replica, event.seq);
-      this.label(event);
+    for (const event of batch.events ?? []) this.put(event.id, event);
+    for (const id of batch.erase ?? []) {
+      const entry = this.log.get(id);
+      if (entry && !entry.event) continue;
+      this.forget(id);
+      this.put(id);
     }
+    for (const id of batch.drop ?? []) this.forget(id);
     for (const event of batch.relabel ?? []) {
       this.unlabel(event);
       this.label(event);
-    }
-    if (batch.withhold && batch.withhold.length > 0) {
-      for (const range of batch.withhold) {
-        for (const seq of [...(this.log.get(range.replica)?.keys() ?? [])]) {
-          if (seq >= range.first && seq <= range.last) this.forget(range.replica, seq, true);
-        }
-        this.advance(range.replica, range.last);
-      }
-      this.ranges = mergeRanges([...this.ranges, ...batch.withhold]);
     }
     if (batch.clearIndex) {
       this.index.activity.clear();
@@ -225,66 +218,49 @@ export class MemoryLedgerStore implements LedgerStore {
 
   /** Forget everything, to load it again. */
   protected reset(): void {
-    for (const map of [this.metadata, this.last, this.log, this.byId, this.blobData, this.subjects, this.blobRefs, this.links, this.index.activity, this.index.record]) {
-      map.clear();
-    }
-    this.ranges = [];
+    for (const map of [this.metadata, this.log, this.blobData, this.names, this.members, this.index.activity, this.index.record]) map.clear();
+    this.position = 0;
     this.commits = 0;
   }
 
-  private advance(replica: string, seq: number): void {
-    if (seq > (this.last.get(replica) ?? 0)) this.last.set(replica, seq);
+  /** Add an entry at the end, or where a rewritten file says it was. */
+  protected put(id: string, event?: LedgerEvent, position = this.position + 1): void {
+    this.position = Math.max(this.position, position);
+    this.log.set(id, { position, id, ...(event ? { event } : {}) });
+    this.member(entryPart(id, event), id, 1);
+    if (event) for (const name of eventNames(event.body)) link(this.names, name, id);
   }
 
-  private linkOf(replica: string, seq: number): string | undefined {
-    const event = this.log.get(replica)?.get(seq);
-    if (event) return linkAfter(event.prev, event.hash);
-    const range = withheldAt(this.ranges, replica, seq);
-    return range ? rangeLink(range, seq) : undefined;
-  }
-
-  private read(ids: ReadonlySet<string> | undefined): readonly LedgerEvent[] {
-    const events = [...(ids ?? [])].flatMap((id) => this.byId.get(id) ?? []);
-    return events.sort((left, right) => compareText(left.clock, right.clock));
+  private member(part: string, id: string, sign: 1 | -1): void {
+    const members = this.members.get(part) ?? { sum: emptySum, ids: new Set() };
+    members.sum = addId(members.sum, id, sign);
+    if (sign === 1) members.ids.add(id);
+    else members.ids.delete(id);
+    if (members.ids.size > 0) this.members.set(part, members);
+    else this.members.delete(part);
   }
 
   private label(event: LedgerEvent): void {
-    const { id } = event;
-    this.byId.set(id, event);
-    const subject = eventSubject(event.body);
-    if (subject) link(this.subjects, subject, id);
-    for (const hash of eventBlobs(event.body)) link(this.blobRefs, hash, id);
-    for (const parent of eventParents(event.body)) link(this.links, parent, id);
+    this.member(entryPart(event.id, event), event.id, 1);
+    for (const name of eventNames(event.body)) link(this.names, name, event.id);
   }
 
-  private unlabel(event: LedgerEvent): void {
-    const { id } = event;
-    for (const map of [this.subjects, this.links]) for (const ids of map.values()) ids.delete(id);
+  private unlabel({ id }: LedgerEvent): void {
+    for (const [part, { ids }] of this.members) if (ids.has(id)) this.member(part, id, -1);
+    for (const ids of this.names.values()) ids.delete(id);
   }
 
-  private forget(replica: string, seq: number, dropBlobs: boolean): void {
-    const events = this.log.get(replica);
-    const event = events?.get(seq);
-    if (!events || !event) return;
-    events.delete(seq);
-    this.byId.delete(event.id);
-    this.subjects.get(eventSubject(event.body))?.delete(event.id);
-    for (const parent of eventParents(event.body)) this.links.get(parent)?.delete(event.id);
-    for (const hash of eventBlobs(event.body)) {
-      const refs = this.blobRefs.get(hash);
-      refs?.delete(event.id);
-      if (dropBlobs && !refs?.size) this.blobData.delete(hash);
+  private forget(id: string): void {
+    const event = this.log.get(id)?.event;
+    if (!event) return;
+    this.log.delete(id);
+    this.member(entryPart(id, event), id, -1);
+    for (const name of eventNames(event.body)) {
+      const ids = this.names.get(name);
+      ids?.delete(id);
+      if (ids?.size === 0) this.names.delete(name);
     }
-  }
-
-  private truncate(replica: string, from: number): void {
-    for (const seq of [...(this.log.get(replica)?.keys() ?? [])]) if (seq >= from) this.forget(replica, seq, false);
-    this.ranges = this.ranges.flatMap((range) => {
-      if (range.replica !== replica || range.last < from) return [range];
-      return range.first < from ? [sliceRange(range, range.first, from - 1)] : [];
-    });
-    if (from <= 1) this.last.delete(replica);
-    else this.last.set(replica, Math.min(this.last.get(replica) ?? 0, from - 1));
+    for (const hash of eventBlobs(event.body)) if (!this.names.has(blobName(hash))) this.blobData.delete(hash);
   }
 }
 

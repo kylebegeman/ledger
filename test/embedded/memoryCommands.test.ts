@@ -33,7 +33,7 @@ describe("ledger memory", () => {
     expect(await invoke("memory.import", project, { store, repository: "example/project" })).toMatchObject({ repository: { added: 0, unchanged: 1 } });
 
     const copy = path.join(root, `copy-${file}`);
-    expect(await invoke("memory.sync", root, { store, with: copy })).toMatchObject({ pushed: 2, gaps: [] });
+    expect(await invoke("memory.sync", root, { store, with: copy })).toMatchObject({ pushed: 2, complete: true, rejected: [] });
     expect((await invoke("memory.brief", root, { store: copy, files: ["src/sync.ts"] })).text).toContain("Use events");
     expect((await invoke("memory.search", root, { store: copy, query: "polling" })).results).toHaveLength(1);
     expect((await invoke("memory.handoff", root, { store: copy })).text).toContain("Decisions and constraints");

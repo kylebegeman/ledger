@@ -3,17 +3,21 @@ import path from "node:path";
 import { deflateRawSync, inflateRawSync } from "node:zlib";
 import type { DatabaseSync, SQLInputValue, StatementSync } from "node:sqlite";
 import { LedgerError } from "../machine.js";
-import { linkAfter } from "./identity.js";
-import type { LedgerEvent, LedgerHeads, LedgerWithheldRange } from "./model.js";
+import type { LedgerEvent } from "./model.js";
 import {
+  addId,
+  blobName,
+  emptySum,
+  entryPart,
   eventBlobs,
-  eventParents,
-  eventSubject,
-  mergeRanges,
-  rangeLink,
-  sliceRange,
+  eventNames,
+  parseSum,
   storeConflict,
+  sumText,
   type LedgerCompactOptions,
+  type LedgerCompactResult,
+  type LedgerEntry,
+  type LedgerEntryState,
   type LedgerFindQuery,
   type LedgerIndexRow,
   type LedgerIndexScope,
@@ -21,29 +25,20 @@ import {
   type LedgerStoreBatch,
   type LedgerStoredBlob,
   type LedgerStoreStats,
+  type LedgerSum,
   type LedgerTermCount,
 } from "./store.js";
 
 const schemaVersion = 1;
-const rangeColumns = 'SELECT replica, first, last, reason, prior AS "from", hashes FROM withheld';
 
 const schema = `
 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
-CREATE TABLE heads (replica TEXT PRIMARY KEY, seq INTEGER NOT NULL) WITHOUT ROWID;
-CREATE TABLE events (
-  replica TEXT NOT NULL, seq INTEGER NOT NULL, id TEXT NOT NULL UNIQUE, clock TEXT NOT NULL, subject TEXT NOT NULL, json TEXT NOT NULL,
-  PRIMARY KEY (replica, seq)
+CREATE TABLE log (
+  position INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, part TEXT NOT NULL, clock TEXT NOT NULL, json TEXT
 );
-CREATE INDEX events_subject ON events (subject, clock) WHERE subject <> '';
-CREATE TABLE withheld (
-  replica TEXT NOT NULL, first INTEGER NOT NULL, last INTEGER NOT NULL, reason TEXT NOT NULL,
-  prior TEXT NOT NULL, hashes TEXT NOT NULL,
-  PRIMARY KEY (replica, first)
-);
-CREATE TABLE erased (replica TEXT NOT NULL, seq INTEGER NOT NULL, id TEXT NOT NULL, PRIMARY KEY (replica, seq)) WITHOUT ROWID;
-CREATE INDEX erased_id ON erased (id);
-CREATE TABLE links (parent TEXT NOT NULL, child TEXT NOT NULL, PRIMARY KEY (parent, child)) WITHOUT ROWID;
-CREATE INDEX links_child ON links (child);
+CREATE INDEX log_part ON log (part, clock, id);
+CREATE TABLE names (name TEXT NOT NULL, clock TEXT NOT NULL, id TEXT NOT NULL, PRIMARY KEY (name, clock, id)) WITHOUT ROWID;
+CREATE TABLE parts (part TEXT PRIMARY KEY, sum TEXT NOT NULL) WITHOUT ROWID;
 CREATE TABLE entries (
   entry INTEGER PRIMARY KEY, scope TEXT NOT NULL, id TEXT NOT NULL, clock TEXT NOT NULL, doc TEXT,
   UNIQUE (scope, id)
@@ -53,8 +48,6 @@ CREATE TABLE terms (term TEXT NOT NULL, entry INTEGER NOT NULL, PRIMARY KEY (ter
 CREATE INDEX terms_entry ON terms (entry);
 CREATE VIRTUAL TABLE search USING fts5(tokens, content='', contentless_delete=1, detail=none);
 CREATE TABLE blobs (hash TEXT PRIMARY KEY, clock TEXT NOT NULL, bytes INTEGER NOT NULL, data BLOB NOT NULL);
-CREATE TABLE blob_refs (hash TEXT NOT NULL, event TEXT NOT NULL, PRIMARY KEY (hash, event)) WITHOUT ROWID;
-CREATE INDEX blob_refs_event ON blob_refs (event);
 `;
 
 export interface SqliteLedgerStoreOptions {
@@ -72,15 +65,16 @@ export function openSqliteStore(options: SqliteLedgerStoreOptions): LedgerStore 
   }
   if (options.path !== ":memory:") mkdirSync(path.dirname(options.path), { recursive: true, mode: 0o700 });
   const database = new sqlite.DatabaseSync(options.path);
+  const busyTimeoutMs = Math.max(0, Math.floor(options.busyTimeoutMs ?? 5_000));
   try {
     if (options.path !== ":memory:" && process.platform !== "win32") chmodSync(options.path, 0o600);
-    database.exec(`PRAGMA busy_timeout = ${Math.max(0, Math.floor(options.busyTimeoutMs ?? 5_000))}`);
+    database.exec(`PRAGMA busy_timeout = ${busyTimeoutMs}`);
     prepareSchema(database);
   } catch (error) {
     database.close();
     throw error;
   }
-  return new SqliteLedgerStore(database);
+  return new SqliteLedgerStore(database, busyTimeoutMs);
 }
 
 function prepareSchema(database: DatabaseSync): void {
@@ -94,8 +88,10 @@ function prepareSchema(database: DatabaseSync): void {
   // Auto-vacuum has to be chosen before the first table exists.
   if (version === 0) database.exec("PRAGMA auto_vacuum = INCREMENTAL");
   database.exec("PRAGMA journal_mode = WAL");
-  // A lost commit could reuse a sequence number the host already has, so commits reach the disk.
+  // Other computers are told how far this one got, so a commit reaches the disk before anyone hears of it.
   database.exec("PRAGMA synchronous = FULL");
+  // Ids are hashes, so they land all over their indexes. SQLite's usual 2 MB would read most pages again and again.
+  database.exec("PRAGMA cache_size = -32768");
   // Erased history is overwritten rather than left in free pages.
   database.exec("PRAGMA secure_delete = ON");
   if (version === schemaVersion) return;
@@ -115,7 +111,10 @@ class SqliteLedgerStore implements LedgerStore {
   readonly durableIndex = true;
   private readonly statements = new Map<string, StatementSync>();
 
-  constructor(private readonly database: DatabaseSync) {}
+  constructor(
+    private readonly database: DatabaseSync,
+    private readonly busyTimeoutMs: number,
+  ) {}
 
   async generation(): Promise<number> {
     return this.storedGeneration();
@@ -125,45 +124,46 @@ class SqliteLedgerStore implements LedgerStore {
     return (this.sql("SELECT value FROM meta WHERE key = ?").get(key) as { value: string } | undefined)?.value;
   }
 
-  async heads(): Promise<LedgerHeads> {
-    const rows = this.sql("SELECT replica, seq FROM heads ORDER BY replica").all() as unknown as readonly {
-      replica: string;
-      seq: number;
-    }[];
-    return Object.fromEntries(rows.map(({ replica, seq }) => [replica, { seq, link: this.linkOf(replica, seq) ?? "" }]));
-  }
-
-  async linkAt(replica: string, seq: number): Promise<string | undefined> {
-    return this.linkOf(replica, seq);
-  }
-
   async event(id: string): Promise<LedgerEvent | undefined> {
-    const row = this.sql("SELECT json FROM events WHERE id = ?").get(id);
+    const row = this.sql("SELECT json FROM log WHERE id = ? AND json IS NOT NULL").get(id);
     return row ? parse(row) : undefined;
   }
 
-  async events(replica: string, after: number, limit: number): Promise<readonly LedgerEvent[]> {
-    return this.sql("SELECT json FROM events WHERE replica = ? AND seq > ? ORDER BY seq LIMIT ?")
-      .all(replica, after, limit)
-      .map(parse);
+  async known(ids: readonly string[]): Promise<ReadonlyMap<string, LedgerEntryState>> {
+    const states = new Map<string, LedgerEntryState>();
+    for (const id of ids) {
+      const part = this.partOf(id);
+      if (part !== undefined) states.set(id, part.startsWith("x") ? "erased" : "held");
+    }
+    return states;
   }
 
-  async about(subject: string): Promise<readonly LedgerEvent[]> {
-    if (!subject) return [];
-    return this.sql("SELECT json FROM events WHERE subject = ? AND subject <> '' ORDER BY clock").all(subject).map(parse);
+  async entries(after: number, limit: number): Promise<readonly LedgerEntry[]> {
+    const rows = this.sql("SELECT position, id, json FROM log WHERE position > ? ORDER BY position LIMIT ?").all(after, limit);
+    return (rows as unknown as readonly { position: number; id: string; json: string | null }[]).map(({ position, id, json }) => ({
+      position,
+      id,
+      ...(json === null ? {} : { event: JSON.parse(json) as LedgerEvent }),
+    }));
   }
 
-  async children(event: string): Promise<readonly LedgerEvent[]> {
-    return this.sql("SELECT e.json FROM links l JOIN events e ON e.id = l.child WHERE l.parent = ? ORDER BY e.clock").all(event).map(parse);
+  async last(): Promise<number> {
+    const row = this.sql("SELECT seq FROM sqlite_sequence WHERE name = 'log'").get() as { seq: number } | undefined;
+    return row?.seq ?? 0;
   }
 
-  async withheld(replica?: string): Promise<readonly LedgerWithheldRange[]> {
-    return this.readRanges(replica);
+  async named(name: string, limit = -1): Promise<readonly LedgerEvent[]> {
+    return this.sql("SELECT l.json FROM names n JOIN log l ON l.id = n.id WHERE n.name = ? ORDER BY n.clock, n.id LIMIT ?").all(name, limit).map(parse);
   }
 
-  async erased(ids: readonly string[]): Promise<ReadonlySet<string>> {
-    const known = this.sql("SELECT 1 FROM erased WHERE id = ?");
-    return new Set(ids.filter((id) => known.get(id) !== undefined));
+  async parts(): Promise<ReadonlyMap<string, LedgerSum>> {
+    const rows = this.sql("SELECT part, sum FROM parts ORDER BY part").all() as unknown as readonly { part: string; sum: string }[];
+    return new Map(rows.map(({ part, sum }) => [part, parseSum(sum)]));
+  }
+
+  async idsIn(part: string, bounds: { readonly from?: string; readonly before?: string } = {}): Promise<readonly string[]> {
+    const rows = this.sql("SELECT id FROM log WHERE part = ? AND clock >= ? AND clock < ? ORDER BY clock, id").all(part, bounds.from ?? "", bounds.before ?? "~");
+    return (rows as unknown as readonly { id: string }[]).map(({ id }) => id);
   }
 
   async find(query: LedgerFindQuery): Promise<readonly LedgerIndexRow[]> {
@@ -224,7 +224,7 @@ class SqliteLedgerStore implements LedgerStore {
 
   async blobs(): Promise<readonly LedgerStoredBlob[]> {
     const rows = this.sql(
-      "SELECT hash, clock, LENGTH(data) AS bytes, EXISTS (SELECT 1 FROM blob_refs r WHERE r.hash = blobs.hash) AS referenced " +
+      "SELECT hash, clock, LENGTH(data) AS bytes, EXISTS (SELECT 1 FROM names WHERE name = 'blob:' || blobs.hash) AS referenced " +
         "FROM blobs ORDER BY clock, hash",
     ).all() as unknown as readonly { hash: string; clock: string; bytes: number; referenced: number }[];
     return rows.map((row) => ({ ...row, referenced: row.referenced === 1 }));
@@ -236,7 +236,8 @@ class SqliteLedgerStore implements LedgerStore {
     const pages = number("PRAGMA page_count", "page_count") - number("PRAGMA freelist_count", "freelist_count");
     return {
       bytes: pages * number("PRAGMA page_size", "page_size"),
-      events: number("SELECT COUNT(*) AS value FROM events", "value"),
+      events: number("SELECT COUNT(*) AS value FROM log WHERE part < 'x'", "value"),
+      erased: number("SELECT COUNT(*) AS value FROM log WHERE part >= 'x'", "value"),
       activity: number("SELECT COUNT(*) AS value FROM entries WHERE scope = 'activity'", "value"),
       records: number("SELECT COUNT(*) AS value FROM entries WHERE scope = 'record'", "value"),
       blobs: number("SELECT COUNT(*) AS value FROM blobs", "value"),
@@ -258,12 +259,19 @@ class SqliteLedgerStore implements LedgerStore {
     }
   }
 
-  async compact(options: LedgerCompactOptions): Promise<number> {
+  async compact(options: LedgerCompactOptions): Promise<LedgerCompactResult> {
     this.database.exec("INSERT INTO search(search) VALUES ('optimize')");
     // Search pages keep words of removed rows in their unused space; only a rewrite clears them.
     this.database.exec(options.scrub ? "VACUUM" : "PRAGMA incremental_vacuum");
-    this.database.exec("PRAGMA wal_checkpoint(TRUNCATE)");
-    return options.generation;
+    // Old pages stay in the write-ahead log while another process reads from it. This can be tried again, so it
+    // waits only a moment and does not hold up the application's thread.
+    this.database.exec(`PRAGMA busy_timeout = ${Math.min(200, this.busyTimeoutMs)}`);
+    try {
+      const { busy } = this.database.prepare("PRAGMA wal_checkpoint(TRUNCATE)").get() as { busy: number };
+      return { generation: options.generation, clean: busy === 0 };
+    } finally {
+      this.database.exec(`PRAGMA busy_timeout = ${this.busyTimeoutMs}`);
+    }
   }
 
   async close(): Promise<void> {
@@ -273,20 +281,31 @@ class SqliteLedgerStore implements LedgerStore {
   }
 
   private apply(batch: LedgerStoreBatch): void {
-    for (const cut of batch.truncate ?? []) this.truncate(cut.replica, cut.from);
-    const putEvent = this.sql("INSERT INTO events (replica, seq, id, clock, subject, json) VALUES (?, ?, ?, ?, ?, ?)");
-    for (const event of batch.events ?? []) {
-      putEvent.run(event.replica, event.seq, event.id, event.clock, eventSubject(event.body), JSON.stringify(event));
+    const sums = new Map<string, LedgerSum>();
+    const put = this.sql("INSERT INTO log (id, part, clock, json) VALUES (?, ?, ?, ?)");
+    const add = (id: string, event?: LedgerEvent): void => {
+      const part = entryPart(id, event);
+      put.run(id, part, event?.clock ?? "", event ? JSON.stringify(event) : null);
+      this.count(sums, part, id, 1);
+      if (event) this.label(event);
+    };
+    for (const event of batch.events ?? []) add(event.id, event);
+    for (const id of batch.erase ?? []) if (this.remove(sums, id) !== "erased") add(id);
+    for (const id of batch.drop ?? []) this.remove(sums, id);
+    const relabel = batch.relabel ?? [];
+    // Another version may have filed these under names this one does not know, so look for the ids themselves.
+    if (relabel.length > 0) this.sql("DELETE FROM names WHERE id IN (SELECT value FROM json_each(?))").run(JSON.stringify(relabel.map((event) => event.id)));
+    for (const event of relabel) {
+      const part = entryPart(event.id, event);
+      this.count(sums, this.partOf(event.id) as string, event.id, -1);
+      this.count(sums, part, event.id, 1);
+      this.sql("UPDATE log SET part = ? WHERE id = ?").run(part, event.id);
       this.label(event);
-      this.advance(event.replica, event.seq);
     }
-    for (const event of batch.relabel ?? []) {
-      this.sql("UPDATE events SET subject = ? WHERE id = ?").run(eventSubject(event.body), event.id);
-      this.sql("DELETE FROM blob_refs WHERE event = ?").run(event.id);
-      this.sql("DELETE FROM links WHERE child = ?").run(event.id);
-      this.label(event);
+    for (const [part, sum] of sums) {
+      if (sum.every((value) => value === 0)) this.sql("DELETE FROM parts WHERE part = ?").run(part);
+      else this.sql("INSERT INTO parts (part, sum) VALUES (?, ?) ON CONFLICT (part) DO UPDATE SET sum = excluded.sum").run(part, sumText(sum));
     }
-    this.withhold(batch.withhold ?? []);
     if (batch.clearIndex) {
       this.database.exec("DELETE FROM terms; DELETE FROM entries; INSERT INTO search(search) VALUES ('delete-all')");
     }
@@ -315,19 +334,36 @@ class SqliteLedgerStore implements LedgerStore {
   }
 
   private label(event: LedgerEvent): void {
-    const { id } = event;
-    for (const hash of eventBlobs(event.body)) this.sql("INSERT OR IGNORE INTO blob_refs (hash, event) VALUES (?, ?)").run(hash, id);
-    for (const parent of eventParents(event.body)) this.sql("INSERT OR IGNORE INTO links (parent, child) VALUES (?, ?)").run(parent, id);
+    const put = this.sql("INSERT INTO names (name, clock, id) VALUES (?, ?, ?)");
+    for (const name of eventNames(event.body)) put.run(name, event.clock, event.id);
   }
 
-  private linkOf(replica: string, seq: number): string | undefined {
-    const event = this.sql(
-      "SELECT json_extract(json, '$.prev') AS prev, json_extract(json, '$.hash') AS hash FROM events WHERE replica = ? AND seq = ?",
-    ).get(replica, seq) as { prev: string | null; hash: string } | undefined;
-    if (event) return linkAfter(event.prev ?? undefined, event.hash);
-    const row = this.sql(`${rangeColumns} WHERE replica = ? AND first <= ? ORDER BY first DESC LIMIT 1`).get(replica, seq);
-    const range = row ? (row as unknown as LedgerWithheldRange) : undefined;
-    return range && seq <= range.last ? rangeLink(range, seq) : undefined;
+  private count(sums: Map<string, LedgerSum>, part: string, id: string, sign: 1 | -1): void {
+    let sum = sums.get(part);
+    if (!sum) {
+      const row = this.sql("SELECT sum FROM parts WHERE part = ?").get(part) as { sum: string } | undefined;
+      sum = row ? parseSum(row.sum) : emptySum;
+    }
+    sums.set(part, addId(sum, id, sign));
+  }
+
+  private partOf(id: string): string | undefined {
+    return (this.sql("SELECT part FROM log WHERE id = ?").get(id) as { part: string } | undefined)?.part;
+  }
+
+  /** Take an event out, with the blobs only it refers to. One that is erased already stays where it is. */
+  private remove(sums: Map<string, LedgerSum>, id: string): LedgerEntryState | undefined {
+    const row = this.sql("SELECT part, json FROM log WHERE id = ?").get(id) as { part: string; json: string | null } | undefined;
+    if (!row) return undefined;
+    if (row.json === null) return "erased";
+    const event = JSON.parse(row.json) as LedgerEvent;
+    for (const name of eventNames(event.body)) this.sql("DELETE FROM names WHERE name = ? AND clock = ? AND id = ?").run(name, event.clock, id);
+    this.sql("DELETE FROM log WHERE id = ?").run(id);
+    this.count(sums, row.part, id, -1);
+    for (const hash of eventBlobs(event.body)) {
+      if (!this.sql("SELECT 1 FROM names WHERE name = ? LIMIT 1").get(blobName(hash))) this.sql("DELETE FROM blobs WHERE hash = ?").run(hash);
+    }
+    return "held";
   }
 
   private putEntry(row: LedgerIndexRow): void {
@@ -351,73 +387,6 @@ class SqliteLedgerStore implements LedgerStore {
     this.sql("DELETE FROM terms WHERE entry = ?").run(found.entry);
     this.sql("DELETE FROM search WHERE rowid = ?").run(found.entry);
     this.sql("DELETE FROM entries WHERE entry = ?").run(found.entry);
-  }
-
-  private withhold(ranges: readonly LedgerWithheldRange[], dropBlobs = true): void {
-    const events = "(SELECT id FROM events WHERE replica = ? AND seq BETWEEN ? AND ?)";
-    for (const range of ranges) {
-      const span = [range.replica, range.first, range.last] as const;
-      const hashes = this.sql(`SELECT DISTINCT hash FROM blob_refs WHERE event IN ${events}`).all(...span);
-      this.sql(`DELETE FROM blob_refs WHERE event IN ${events}`).run(...span);
-      this.sql(`DELETE FROM links WHERE child IN ${events}`).run(...span);
-      for (const { hash } of dropBlobs ? (hashes as unknown as readonly { hash: string }[]) : []) {
-        this.sql("DELETE FROM blobs WHERE hash = ? AND NOT EXISTS (SELECT 1 FROM blob_refs r WHERE r.hash = blobs.hash)").run(hash);
-      }
-      this.sql("DELETE FROM events WHERE replica = ? AND seq BETWEEN ? AND ?").run(range.replica, range.first, range.last);
-      this.advance(range.replica, range.last);
-    }
-    for (const replica of dropBlobs ? new Set(ranges.map((range) => range.replica)) : []) {
-      const added = ranges.filter((range) => range.replica === replica);
-      // Only the rows these ranges touch are read and rewritten, so expiring a long history stays cheap.
-      const first = Math.min(...added.map((range) => range.first)) - 1;
-      const last = Math.max(...added.map((range) => range.last)) + 1;
-      const known = this.withIds(this.sql(`${rangeColumns} WHERE replica = ? AND last >= ? AND first <= ?`).all(replica, first, last));
-      this.replaceRanges(replica, known, mergeRanges([...known, ...added]));
-    }
-  }
-
-  private truncate(replica: string, from: number): void {
-    const cut = this.readRanges(replica).filter((range) => range.last >= from);
-    this.withhold([{ replica, first: from, last: Number.MAX_SAFE_INTEGER, reason: "expired", from: "", hashes: "" }], false);
-    this.replaceRanges(replica, cut, cut.flatMap((range) => (range.first < from ? [sliceRange(range, range.first, from - 1)] : [])));
-    if (from <= 1) this.sql("DELETE FROM heads WHERE replica = ?").run(replica);
-    else this.sql("UPDATE heads SET seq = ? WHERE replica = ?").run(from - 1, replica);
-  }
-
-  private readRanges(replica?: string): readonly LedgerWithheldRange[] {
-    return this.withIds(
-      replica === undefined
-        ? this.sql(`${rangeColumns} ORDER BY replica, first`).all()
-        : this.sql(`${rangeColumns} WHERE replica = ? ORDER BY first`).all(replica),
-    );
-  }
-
-  private withIds(rows: readonly unknown[]): readonly LedgerWithheldRange[] {
-    return rows.map((row) => {
-      const range = { ...(row as LedgerWithheldRange) };
-      if (range.reason !== "erased") return range;
-      const ids = this.sql("SELECT id FROM erased WHERE replica = ? AND seq BETWEEN ? AND ? ORDER BY seq").all(range.replica, range.first, range.last);
-      return { ...range, ids: (ids as unknown as readonly { id: string }[]).map((item) => item.id) };
-    });
-  }
-
-  private replaceRanges(replica: string, before: readonly LedgerWithheldRange[], after: readonly LedgerWithheldRange[]): void {
-    for (const range of before) {
-      this.sql("DELETE FROM withheld WHERE replica = ? AND first = ?").run(replica, range.first);
-      this.sql("DELETE FROM erased WHERE replica = ? AND seq BETWEEN ? AND ?").run(replica, range.first, range.last);
-    }
-    const put = this.sql("INSERT INTO withheld (replica, first, last, reason, prior, hashes) VALUES (?, ?, ?, ?, ?, ?)");
-    const putId = this.sql("INSERT INTO erased (replica, seq, id) VALUES (?, ?, ?)");
-    for (const range of after) {
-      put.run(range.replica, range.first, range.last, range.reason, range.from, range.hashes);
-      for (const [index, id] of (range.ids ?? []).entries()) putId.run(range.replica, range.first + index, id);
-    }
-  }
-
-  private advance(replica: string, seq: number): void {
-    this.sql(
-      "INSERT INTO heads (replica, seq) VALUES (?, ?) ON CONFLICT (replica) DO UPDATE SET seq = MAX(seq, excluded.seq)",
-    ).run(replica, seq);
   }
 
   private sql(text: string): StatementSync {

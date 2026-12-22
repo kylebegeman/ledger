@@ -17,18 +17,20 @@ import { threadId } from "node:worker_threads";
 import { LedgerError } from "../machine.js";
 import { canonicalJson, sha256 } from "./identity.js";
 import { MemoryLedgerStore } from "./memoryStore.js";
-import type { LedgerEvent, LedgerWithheldRange } from "./model.js";
-import { storeConflict, type LedgerCompactOptions, type LedgerStore, type LedgerStoreBatch } from "./store.js";
+import type { LedgerEvent } from "./model.js";
+import { storeConflict, type LedgerCompactOptions, type LedgerCompactResult, type LedgerStore, type LedgerStoreBatch } from "./store.js";
 
 const fileFormat = 1;
 
 /** The parts of a batch that are history. The index is rebuilt from them. */
 interface JournalLine {
-  /** Written last by a rewrite: how many commits it stands for. */
-  readonly commits?: number;
+  /** Written last by a rewrite: how many commits it stands for, and the highest position they used. */
+  readonly rewritten?: { readonly commits: number; readonly position: number };
+  /** Written by a rewrite: entries where they were. An erased one is its id alone. */
+  readonly entries?: readonly (readonly [number, LedgerEvent | string])[];
   readonly events?: readonly LedgerEvent[];
-  readonly withhold?: readonly LedgerWithheldRange[];
-  readonly truncate?: readonly { readonly replica: string; readonly from: number }[];
+  readonly erase?: readonly string[];
+  readonly drop?: readonly string[];
   readonly blobs?: readonly { readonly hash: string; readonly clock: string; readonly data: string }[];
   readonly dropBlobs?: readonly string[];
   readonly meta?: Readonly<Record<string, string | null>>;
@@ -77,19 +79,18 @@ class FileLedgerStore extends MemoryLedgerStore {
   }
 
   /** Rewrite the journal as the current state, without removed content. */
-  override async compact(options: LedgerCompactOptions): Promise<number> {
+  override async compact(options: LedgerCompactOptions): Promise<LedgerCompactResult> {
     if (options.generation !== this.commits) throw storeConflict();
     // Counted as a commit, so a process that read the old file reads the new one before it goes on.
     const commits = this.commits + 1;
-    const events = [...this.log.values()].flatMap((replica) => [...replica.values()]);
+    const entries = [...this.log.values()].map(({ position, id, event }) => [position, event ?? id] as const);
     const lines: JournalLine[] = [
       { meta: Object.fromEntries(this.metadata) },
-      ...(this.ranges.length > 0 ? [{ withhold: this.ranges }] : []),
-      ...chunk(events, 500).map((items) => ({ events: items })),
+      ...chunk(entries, 500).map((items) => ({ entries: items })),
       ...[...this.blobData].map(([hash, blob]) => ({
         blobs: [{ hash, clock: blob.clock, data: Buffer.from(blob.data).toString("base64") }],
       })),
-      { commits },
+      { rewritten: { commits, position: this.position } },
     ];
     const temporary = `${this.file}.${process.pid}.tmp`;
     this.locked(() => {
@@ -112,7 +113,7 @@ class FileLedgerStore extends MemoryLedgerStore {
       this.size = content.length;
       this.inode = statSync(this.file).ino;
     });
-    return commits;
+    return { generation: commits, clean: true };
   }
 
   private load(): void {
@@ -137,11 +138,18 @@ class FileLedgerStore extends MemoryLedgerStore {
         continue;
       }
       const journal = entry as JournalLine;
+      for (const [position, item] of journal.entries ?? []) {
+        if (typeof item === "string") this.put(item, undefined, position);
+        else this.put(item.id, item, position);
+      }
       this.apply({
         ...journal,
         blobs: journal.blobs?.map((blob) => ({ ...blob, data: Buffer.from(blob.data, "base64") })),
       });
-      if (journal.commits !== undefined) base = journal.commits - index;
+      if (journal.rewritten) {
+        base = journal.rewritten.commits - index;
+        this.position = journal.rewritten.position;
+      }
     }
     this.commits = lines.length === 0 ? 0 : base + lines.length - 1;
     this.size = end;
@@ -268,9 +276,9 @@ function removeQuietly(file: string): void {
 
 function journalLine(batch: LedgerStoreBatch): JournalLine | undefined {
   const line: JournalLine = {
-    ...(batch.truncate?.length ? { truncate: batch.truncate } : {}),
     ...(batch.events?.length ? { events: batch.events } : {}),
-    ...(batch.withhold?.length ? { withhold: batch.withhold } : {}),
+    ...(batch.erase?.length ? { erase: batch.erase } : {}),
+    ...(batch.drop?.length ? { drop: batch.drop } : {}),
     ...(batch.blobs?.length
       ? {
           blobs: batch.blobs.map((blob) => ({

@@ -40,9 +40,10 @@ until a named adopter needed it, and Loom is that adopter.
 
 Ledger gains an embedded form beside the repository form.
 
-1. Its source of truth is an append-only event log per replica, held in storage
-   the host chooses. Records, conflicts, and truth status are functions of the
-   set of events, so replicas that hold the same events agree.
+1. Its source of truth is a set of events, held in storage the host chooses. An
+   event's id is a hash of its content. Records, conflicts, and truth status are
+   functions of the set, so replicas that hold the same events agree. Copies are
+   compared by what their events add up to, and merged by exchanging the rest.
 2. D001 still governs repositories. An embedded Ledger exports to the same
    Markdown records and imports them, so history never depends on the host.
 3. Activity, receipts, and knowledge are separate levels. Activity can expire;
@@ -63,17 +64,22 @@ Rejected:
 - **A CRDT library.** It would add a production dependency and an opaque
   format, and records change rarely enough that a field-by-field merge with
   visible conflicts is easier to trust.
+- **A numbered log for each replica.** The first version had one, with a hash
+  chain to find gaps. Every cloned disk and restored backup then put different
+  events in the same places, and moving one of them aside, while keeping account
+  of places whose content was erased or expired, lost events in two reviews in a
+  row. A set has no places to disagree about.
 - **Signed events.** D006's reasoning still holds: replicas of one Ledger trust
-  each other, and hashes already catch damage and split histories.
+  each other, and ids already catch damage.
 - **A separate package.** The two forms share records, path patterns, and the
   Markdown bridge, and would drift apart.
 
 ## Consequences
 
 The package holds two storage models, and a change to record fields has to
-consider both. Hosts must supply sign-in and decide which replicas a client may
-write for. The event format is versioned from the start, because old events stay
-in people's histories.
+consider both. Hosts must supply sign-in and decide which clients may erase. The
+event format is versioned from the start, because old events stay in people's
+histories.
 
 ## Revisit Criteria
 

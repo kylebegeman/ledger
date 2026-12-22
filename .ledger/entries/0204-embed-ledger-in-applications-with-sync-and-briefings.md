@@ -60,9 +60,10 @@ SQLite, file, and memory stores.
 
 - Capture records requests, edits, commands, commits, and releases, redacts
   credentials, and consolidates activity into receipts without a model.
-- Sync keeps several computers level through a host. It survives interruption,
-  refuses history with holes, merges concurrent edits by field, and repairs a
-  replica that was cloned or restored.
+- Sync keeps several computers level through a host. A history is a set of
+  events named by their content, so cloned disks, restored backups, and old
+  bundles merge like anything else. Both sides add up what they hold to know
+  that they are done. Concurrent edits merge by field.
 - Truth status follows confirmations, replacements, and reverts, and an agent
   cannot confirm its own claim without observed evidence.
 - Context answers questions with sourced lines inside a token budget.
@@ -82,15 +83,15 @@ and the rejected alternatives.
 
 - Files: `src/embedded/**`, `src/machine.ts`, `test/embedded/**`
 - Changed: The engine, three stores behind one contract, and their tests. New
-  error codes: `confirmation-needs-evidence`, `history-diverged`,
+  error codes: `confirmation-needs-evidence`,
   `history-erased`, `record-conflict`, `store-conflict`, and
   `sync-incompatible`.
 - Anchor: `openLedger`, `LedgerStore`, `foldRecord`, `resolveTruths`, `applyPage`
 - On conflict: Views must stay functions of the event set. Anything that
   depends on arrival order makes replicas disagree. Every change runs inside
-  `transact` and must start from what the store holds. An event's id, content,
-  and content hash never change; only its place in a log does. Refer to events
-  by id, never by place.
+  `transact` and must start from what the store holds. An event's id is a hash
+  of its content, so nothing about it can change. A position in a store is that
+  store's own business; never let meaning depend on one.
 
 ### Path patterns
 
@@ -128,21 +129,22 @@ embed Ledger with no new dependency.
 
 - Replicas that hold the same events show the same records, statuses, labels,
   and conflicts, whatever order the events arrived in.
-- An event is accepted only when every earlier event of its replica is
-  accounted for and it follows the same history.
-- When copies of a replica part, the client's events move to a log whose id
-  follows from where they part, so every holder builds the same log. The move
-  is one commit, and the host's log never changes.
-- Sync reports `complete` only when nothing was left out.
-- Nothing from a page is stored while two copies of a replica disagree.
-- A replica never writes while its own later events are still arriving.
+- An event's id is a hash of everything it says. Another event under a known id
+  is refused, so a client can add to a history and never change it.
+- Without permission to erase, a client cannot erase, whether it sends an
+  erasure or says that events are gone already.
+- A sync is done when both sides add up to the same, or when what differs was
+  refused and is listed. Positions only make it faster.
+- One event that cannot be accepted holds up nothing else.
 - Text is redacted before it is hashed or stored.
 - Erased content does not come back, including from a replica that was offline,
   and cannot be guessed from what is kept.
 - Work on a page or a query grows no faster than its size allows, whoever sent
   it.
-- Retention never removes receipts, knowledge, or history the host has not
-  acknowledged.
+- Retention never removes receipts, knowledge, or activity the host would still
+  take and has not received. A copy never takes activity older than its horizon.
+- Consolidation replaces only what rests on activity it can see, and stops
+  writing when nothing new was recorded, on one computer or on several.
 - Consolidation never replaces a statement or title that someone wrote.
 - An agent's confirmation without observed evidence never counts, on any
   replica.
@@ -155,24 +157,27 @@ embed Ledger with no new dependency.
 
 ## Notes
 
-Two independent reviews reproduced 21 and then 12 defects, among them unnoticed
-clones, content left behind after erasure, and pages that could stall a host.
-Most of the second set had one cause: events were named by their place in a log,
-so moving them meant rewriting every reference to them. Events now have
-permanent ids, and a move changes places alone. Each defect has a test in
-`test/embedded/durability.test.ts` or `capture.test.ts`.
+Three independent reviews shaped this before anyone used it. The first two found
+21 and 12 defects and the third 12 more, among them two ways to lose events
+without any hostile client. Most had one cause: each replica had a numbered log,
+so clones and restored backups put different events in the same places, and
+every fix had to move places and account for the ones that were left. Events are
+now named by their content and a history is only a set, which removed the
+machinery instead of repairing it. D010 records the choice. Each defect has a
+test in `test/embedded/`.
 
 The randomized convergence test had passed at first without ever creating a
-record, and later without ever expiring one. The version here restores hosts
-from backups, clones computers, crashes them between commits, and checks that
-each of those happened and that nothing any computer held was lost. A longer
-search found one more defect, a moved log that could drop content it alone held.
-After the fix, 6,000 seeds ran without a difference.
+record, later without ever expiring one, and once more after the redesign
+because a sync repairs whatever went wrong before it. It now also compares both
+sides right after every sync, uses a host that is a client of another host,
+replays old bundles, and lets other computers write in between. A second one
+does the same for receipts, and found computers that corrected each other
+forever.
 
-On an M-series Mac with 60,000 edits and 3,000 receipts in a 148 MB SQLite
-file, recording a turn took 1 ms, a briefing 36 ms, a search 3 to 6 ms, and a
-sync with nothing new 1 ms. Sending the whole history to an empty host took 10
-seconds.
+On an M-series Mac with 60,000 edits and 3,000 receipts in a 144 MB SQLite
+file, recording a turn took 1 ms, a briefing 28 ms, a search 9 ms, a sync with
+nothing new under 1 ms, and finding and repairing one missing event 2 ms.
+Sending the whole history to an empty host took 14 seconds.
 
 Redaction found credential-shaped text in about 0.07% of the lines of a
 1.1-million-line codebase, nearly all of it test fixtures.

@@ -3,12 +3,12 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach } from "vitest";
 import { openFileStore } from "../../src/embedded/fileStore.js";
-import { eachEventOf } from "../../src/embedded/indexing.js";
+import { digestOf, partSums } from "../../src/embedded/exchange.js";
 import { openLedger, type Ledger, type OpenLedgerOptions } from "../../src/embedded/ledger.js";
 import { MemoryLedgerStore } from "../../src/embedded/memoryStore.js";
 import type { LedgerActivity, LedgerEvent, LedgerOrigin, LedgerReceiptFields } from "../../src/embedded/model.js";
 import { openSqliteStore } from "../../src/embedded/sqliteStore.js";
-import { sliceRange, type LedgerStore } from "../../src/embedded/store.js";
+import type { LedgerEntry, LedgerStore } from "../../src/embedded/store.js";
 
 const cleanups: (() => Promise<void>)[] = [];
 
@@ -58,24 +58,44 @@ export async function openTestLedger(options: Partial<OpenLedgerOptions> = {}): 
   return ledger;
 }
 
-/** A second copy of a replica, as a cloned disk or a restored backup leaves it. */
-export async function copyOf(ledger: Ledger, options: { readonly upTo?: number; readonly now?: () => number; readonly store?: LedgerStore } = {}): Promise<Ledger> {
-  const { upTo = Infinity, store = new MemoryLedgerStore() } = options;
-  const events: LedgerEvent[] = [];
-  for (const replica of Object.keys(await ledger.store.heads())) {
-    await eachEventOf(ledger.store, replica, 0, async (page) => {
-      events.push(...page.filter((event) => event.seq <= upTo));
-    });
+class CopiedStore extends MemoryLedgerStore {
+  restore(entries: readonly LedgerEntry[]): void {
+    for (const { id, event, position } of entries) this.put(id, event, position);
   }
-  const withhold = (await ledger.store.withheld()).flatMap((range) => (range.first <= upTo ? [sliceRange(range, range.first, Math.min(range.last, upTo))] : []));
+}
+
+/** Every entry of a store, in the order they arrived. */
+export async function entriesOf(ledger: Ledger): Promise<readonly LedgerEntry[]> {
+  return ledger.store.entries(0, 1_000_000);
+}
+
+export async function eventsOf(ledger: Ledger): Promise<readonly LedgerEvent[]> {
+  return (await entriesOf(ledger)).flatMap(({ event }) => event ?? []);
+}
+
+/** What a store adds up to. Two that hold the same events give the same answer. */
+export async function digest(ledger: Ledger, horizon = ""): Promise<string> {
+  return digestOf(await partSums(ledger.store, horizon));
+}
+
+/**
+ * A second copy of a computer's Ledger, as a cloned disk or a restored backup
+ * leaves it. In a store of another kind, its positions no longer mean the same
+ * to its clients, and it has forgotten how far it got with its own host.
+ */
+export async function copyOf(ledger: Ledger, options: { readonly upTo?: number; readonly now?: () => number; readonly store?: LedgerStore } = {}): Promise<Ledger> {
+  const { upTo = Infinity, store = new CopiedStore() } = options;
+  const entries = (await entriesOf(ledger)).filter(({ position }) => position <= upTo);
   const blobs = await Promise.all((await ledger.store.blobs()).map(async ({ hash, clock }) => ({ hash, clock, data: (await ledger.store.blob(hash))! })));
-  const kept = Object.fromEntries(await Promise.all(["clock", "last-number:receipt", "last-number:knowledge"].map(async (key) => [key, (await ledger.store.meta(key)) ?? null])));
+  const host = store instanceof CopiedStore ? await ledger.store.meta("host") : undefined;
+  const keys = ["ledger", "replica", "numbering", "clock", "last-number:receipt", "last-number:knowledge", "horizon", ...(host ? ["host", `peer:${host}`] : [])];
+  const meta = Object.fromEntries(await Promise.all(keys.map(async (key) => [key, (await ledger.store.meta(key)) ?? null])));
+  if (store instanceof CopiedStore) store.restore(entries);
   await store.commit({
     generation: 0,
-    events,
-    withhold,
+    ...(store instanceof CopiedStore ? {} : { events: entries.flatMap(({ event }) => event ?? []), erase: entries.flatMap(({ id, event }) => (event ? [] : [id])) }),
     blobs,
-    meta: { ...kept, ledger: ledger.id, replica: ledger.replica, numbering: ledger.numbering ? "on" : "off" },
+    meta,
   });
   return openTestLedger({ store, ...(options.now ? { now: options.now } : {}) });
 }
@@ -125,12 +145,12 @@ export function receipt(title: string, extra: Partial<LedgerReceiptFields> = {})
   return { title, outcome: "completed", origin: agent, ...extra };
 }
 
-/** Everything a reader can see, without the parts that name this copy. */
+/** Everything a reader can see, and what the history adds up to. */
 export async function visible(ledger: Ledger): Promise<Readonly<Record<string, unknown>>> {
   const records = await ledger.records({ limit: 500 });
   const activity = await ledger.activity({ limit: 500 });
-  const { vector, conflicts, gaps, withheld } = await ledger.status();
-  return { records: records.items, activity: activity.items, vector, conflicts, gaps, withheld };
+  const { conflicts, gaps, stats } = await ledger.status();
+  return { records: records.items, activity: activity.items, conflicts, gaps, erased: stats.erased, digest: await digest(ledger) };
 }
 
 export { readFile, writeFile };

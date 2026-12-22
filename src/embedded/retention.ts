@@ -1,9 +1,9 @@
-import { clockAt, compareText } from "./identity.js";
-import { eachEventOf, yieldToHost } from "./indexing.js";
-import type { Ledger } from "./ledger.js";
-import type { LedgerEvent, LedgerVector } from "./model.js";
-import { isUnderstood } from "./schema.js";
-import { withholdEvents } from "./store.js";
+import { clockAt } from "./identity.js";
+import { yieldToHost } from "./indexing.js";
+import { horizonKey, type Ledger } from "./ledger.js";
+import type { LedgerEvent } from "./model.js";
+import { dayPart } from "./store.js";
+import { currentPeer } from "./synchronize.js";
 
 /** How long detail is kept. Receipts, knowledge, and judgments never expire. */
 export interface LedgerRetention {
@@ -16,8 +16,11 @@ export interface LedgerRetention {
 }
 
 export interface MaintainOptions extends LedgerRetention {
-  /** What the host holds, from the last sync. History it does not have is never removed. */
-  readonly acknowledged?: LedgerVector;
+  /**
+   * This Ledger has a host, even if it never reached one. Nothing the host has
+   * not received is removed. Once a sync succeeded this is always the case.
+   */
+  readonly keepUnsent?: boolean;
 }
 
 export interface LedgerMaintenanceReport {
@@ -35,9 +38,10 @@ const pageSize = 500;
 export async function maintainLedger(ledger: Ledger, options: MaintainOptions): Promise<LedgerMaintenanceReport> {
   return ledger.transact(async () => {
     const { store } = ledger;
+    await ledger.finishScrub();
     const now = ledger.now();
     const bytesBefore = (await store.stats()).bytes;
-    const held = await unsentFrom(ledger, options.acknowledged);
+    const held = await unsentFrom(ledger, options.keepUnsent === true);
     let droppedDetail = 0;
     let expiredActivity = 0;
 
@@ -51,15 +55,14 @@ export async function maintainLedger(ledger: Ledger, options: MaintainOptions): 
       droppedDetail += old.length;
     }
     if (options.activityDays !== undefined) {
-      expiredActivity += await expireActivity(ledger, clockAt(now - options.activityDays * day), options.acknowledged, Infinity);
+      expiredActivity += await expireActivity(ledger, clockAt(now - Math.max(0, options.activityDays) * day), held);
     }
 
     let { bytes } = await store.stats();
     if (options.maxBytes !== undefined && bytes > options.maxBytes) {
-      const blobs = await removable();
       let excess = bytes - options.maxBytes;
       const drop: string[] = [];
-      for (const blob of blobs) {
+      for (const blob of await removable()) {
         if (excess <= 0) break;
         drop.push(blob.hash);
         excess -= blob.bytes;
@@ -68,7 +71,7 @@ export async function maintainLedger(ledger: Ledger, options: MaintainOptions): 
       droppedDetail += drop.length;
       ({ bytes } = await store.stats());
       while (bytes > options.maxBytes) {
-        const expired = await expireActivity(ledger, clockAt(now + day), options.acknowledged, pageSize);
+        const expired = await expireActivity(ledger, `${clockAt(now)}~`, held, pageSize);
         if (expired === 0) break;
         expiredActivity += expired;
         ({ bytes } = await store.stats());
@@ -86,44 +89,47 @@ export async function maintainLedger(ledger: Ledger, options: MaintainOptions): 
   });
 }
 
-/** Earliest clock of the events the host does not have. */
-async function unsentFrom(ledger: Ledger, acknowledged: LedgerVector | undefined): Promise<string | undefined> {
-  if (!acknowledged) return undefined;
+/** Earliest clock of the events the host does not have, or undefined when nothing has to wait for one. */
+async function unsentFrom(ledger: Ledger, hasHost: boolean): Promise<string | undefined> {
+  const peer = await currentPeer(ledger);
+  if (!peer) return hasHost ? "" : undefined;
   let first: string | undefined;
-  for (const replica of Object.keys(await ledger.store.heads())) {
-    // Clocks can go back within a log, once a computer's wrong clock was corrected.
-    await eachEventOf(ledger.store, replica, acknowledged[replica] ?? 0, async (events) => {
-      for (const { clock } of events) if (first === undefined || clock < first) first = clock;
-    });
+  const wait = (event: LedgerEvent | undefined): void => {
+    if (event && (first === undefined || event.clock < first)) first = event.clock;
+  };
+  // The host has what was sent to it, except what it refused.
+  for (const { event } of peer.rest?.rejected ?? []) wait(await ledger.store.event(event));
+  for (let after = peer.sent; ; ) {
+    const entries = await ledger.store.entries(after, pageSize);
+    for (const { event } of entries) wait(event);
+    const last = entries.at(-1);
+    if (!last || entries.length < pageSize) return first;
+    after = last.position;
   }
-  return first;
 }
 
-/** Remove the oldest activity before a clock. Gaps explain what is missing and releases divide the history, so both stay. */
-async function expireActivity(ledger: Ledger, before: string, acknowledged: LedgerVector | undefined, limit: number): Promise<number> {
+/**
+ * Remove the oldest activity before a clock. This copy then remembers one
+ * clock rather than each event, and takes nothing older from anyone.
+ */
+async function expireActivity(ledger: Ledger, before: string, held: string | undefined, limit = Infinity): Promise<number> {
   const { store } = ledger;
-  const candidates: LedgerEvent[] = [];
-  for (const [replica, head] of Object.entries(await store.heads())) {
-    const last = Math.min(head.seq, acknowledged ? (acknowledged[replica] ?? 0) : head.seq);
-    let found = 0;
-    for (let after = 0; after < last && found < limit; ) {
-      const events = await store.events(replica, after, pageSize);
-      const tail = events.at(-1);
-      if (!tail) break;
-      for (const event of events) {
-        if (event.seq > last || event.clock >= before || found >= limit) continue;
-        if (event.body.kind !== "activity" || !isUnderstood(event.body) || ["gap", "release"].includes(event.body.activity.type)) continue;
-        candidates.push(event);
-        found += 1;
-      }
-      after = tail.seq;
+  const end = held !== undefined && held < before ? held : before;
+  if ((await ledger.horizon()) >= end) return 0;
+  let expired = 0;
+  for (const part of (await store.parts()).keys()) {
+    if (!part.startsWith("d") || part > dayPart(end)) continue;
+    const ids = await store.idsIn(part, { before: end });
+    for (let start = 0; start < ids.length; start += pageSize) {
+      const chosen = ids.slice(start, Math.min(start + pageSize, ids.length));
+      const events = (await Promise.all(chosen.map((id) => store.event(id)))).filter((event): event is LedgerEvent => event !== undefined);
+      // Everything up to the last one goes in the same commit, so the clock never promises more than is gone.
+      const horizon = `${events.at(-1)?.clock ?? ""}~`;
+      await ledger.putEvents({ events: [], drop: chosen, meta: { [horizonKey]: horizon } }, events);
+      expired += chosen.length;
+      if (expired >= limit) return expired;
+      await yieldToHost();
     }
   }
-  const expired = candidates.sort((left, right) => compareText(left.clock, right.clock)).slice(0, limit === Infinity ? undefined : limit);
-  for (let index = 0; index < expired.length; index += pageSize) {
-    const events = expired.slice(index, index + pageSize);
-    await ledger.putEvents({ events: [], withhold: withholdEvents(events, "expired") }, events);
-    await yieldToHost();
-  }
-  return expired.length;
+  return expired;
 }

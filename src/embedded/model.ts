@@ -1,8 +1,8 @@
 /**
- * The embedded Ledger's data model. An embedded Ledger is an append-only log of
- * events. Every other view (records, truth status, search) is a pure function
- * of the set of events a replica holds, so two replicas with the same events
- * show the same history whatever order the events arrived in.
+ * The embedded Ledger's data model. An embedded Ledger is a set of events that
+ * only grows. Every other view (records, truth status, search) is a pure
+ * function of that set, so two replicas with the same events show the same
+ * history whatever order the events arrived in, and wherever they came from.
  */
 
 export const ledgerEventVersion = 1 as const;
@@ -271,6 +271,8 @@ export interface LedgerErasure {
    * Receipts that list the file keep its name; erase them with `records`.
    */
   readonly activityPaths?: readonly string[];
+  /** Single events by id, for example ones a broken or hostile client wrote. */
+  readonly events?: readonly string[];
   readonly reason: string;
 }
 
@@ -309,66 +311,17 @@ export type LedgerEventBody =
     }
   | { readonly kind: "erasure"; readonly erasure: LedgerErasure };
 
-/**
- * One event. What it says never changes: `id`, `clock`, `at`, `body`, and
- * `salt`, which `hash` covers. Where it sits can: when two copies of a replica
- * part ways, one branch moves to another log, and its events keep their ids.
- */
+/** One event. It never changes: a different clock, date, or body is a different event with another id. */
 export interface LedgerEvent {
   readonly v: typeof ledgerEventVersion;
-  /** Permanent, and how every other event refers to this one. */
+  /** A hash of the fields below, and how every other event refers to this one. */
   readonly id: string;
   /** Hybrid logical clock. Sorts lexicographically and orders events across replicas. */
   readonly clock: string;
   /** When the thing happened, which can be earlier than when it was recorded. */
   readonly at: string;
   readonly body: LedgerEventBody;
-  /** Random and never repeated elsewhere, so nobody can guess erased content and check it against a hash. */
-  readonly salt: string;
-  /** SHA-256 of the fields above. */
-  readonly hash: string;
-
-  /** The log this event is in, and its place there. */
-  readonly replica: string;
-  /** Contiguous from 1 within a replica, so missing history is detectable. */
-  readonly seq: number;
-  /** Link of the place before. Equal links mean equal logs up to there. */
-  readonly prev?: string;
 }
-
-/** Events a replica accounts for but no longer has the content of. */
-export interface LedgerWithheldRange {
-  readonly replica: string;
-  readonly first: number;
-  readonly last: number;
-  /** `moved` means the same event is held in another log too, and its content is kept there. */
-  readonly reason: "erased" | "expired" | "moved";
-  /** Link of the place before `first`, or empty at the start of the log. */
-  readonly from: string;
-  /** The short hash of each event in order, so copies can still be compared and moved. */
-  readonly hashes: string;
-  /** For erased events, their ids in order, so whatever was written from them is erased too. */
-  readonly ids?: readonly string[];
-}
-
-/** Length of a short hash or link, in hex characters. */
-export const shortHashLength = 12;
-
-export function shortHash(hash: string): string {
-  return hash.slice(0, shortHashLength);
-}
-
-/** Where a copy of a replica's log ends. */
-export interface LedgerHead {
-  readonly seq: number;
-  /** Link of the place at `seq`. */
-  readonly link: string;
-}
-
-export type LedgerHeads = Readonly<Record<string, LedgerHead>>;
-
-/** Highest contiguous sequence number held per replica. */
-export type LedgerVector = Readonly<Record<string, number>>;
 
 export interface LedgerBlob {
   readonly hash: string;

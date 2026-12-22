@@ -1,15 +1,17 @@
 import { stat } from "node:fs/promises";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
-import { eventBlobs, mergeRanges, rangeLink, sliceRange } from "../../src/embedded/store.js";
-import { shortHashLength, type LedgerWithheldRange } from "../../src/embedded/model.js";
-import { linkAfter } from "../../src/embedded/identity.js";
+import { addId, emptySum, entryPart, eventBlobs, eventNames, parseSum, sumText } from "../../src/embedded/store.js";
 import { eachEvent } from "../../src/embedded/indexing.js";
+import type { LedgerEvent } from "../../src/embedded/model.js";
 import { maintainLedger } from "../../src/embedded/retention.js";
 import {
   agent,
   check,
+  copyOf,
   edit,
+  entriesOf,
+  eventsOf,
   human,
   openStore,
   openTestLedger,
@@ -107,7 +109,7 @@ describe.each(storeKinds)("embedded Ledger on the %s store", (kind) => {
     expect((await ledger.activity()).items.map((item) => item.activity.origin.thread)).toEqual(["thread-2"]);
     expect((await ledger.store.blobs()).length).toBe(1);
     // Its edit and both revisions of the receipt. The number alone says nothing.
-    expect(await ledger.status()).toMatchObject({ withheld: { erased: 3, expired: 0 } });
+    expect((await ledger.status()).stats).toMatchObject({ erased: 3 });
 
     expect(await ledger.append([{ activity: edit(["src/c.ts"]) }])).toEqual([undefined]);
     await expect(ledger.addReceipt(receipt("Again"))).rejects.toMatchObject({ code: "history-erased" });
@@ -130,12 +132,12 @@ describe.each(storeKinds)("embedded Ledger on the %s store", (kind) => {
     time.advance(100 * 86_400_000);
     await ledger.append([{ activity: edit(["src/new.ts"]), patches: { "src/new.ts": "+new\n" } }]);
 
-    const held = await maintainLedger(ledger, { activityDays: 30, detailDays: 7, acknowledged: { [ledger.replica]: 2 } });
-    // Only the two events the host confirmed can go, with their patches.
-    expect(held).toMatchObject({ expiredActivity: 2, droppedDetail: 2 });
-    expect(await ledger.store.blobs()).toHaveLength(4);
+    // It has a host that it never reached, so everything waits for that.
+    expect(await maintainLedger(ledger, { activityDays: 30, detailDays: 7, maxBytes: 1, keepUnsent: true })).toMatchObject({ expiredActivity: 0, droppedDetail: 0 });
+    expect(await ledger.store.blobs()).toHaveLength(6);
     const report = await maintainLedger(ledger, { activityDays: 30, detailDays: 7 });
-    expect(report).toMatchObject({ expiredActivity: 3, overBudget: false });
+    expect(report).toMatchObject({ expiredActivity: 5, overBudget: false });
+    expect((await ledger.status()).expiredBefore).toBe("2026-12-01T09:00:00.000Z");
     expect((await ledger.activity()).items.map((item) => item.activity.type)).toEqual(["edit", "gap"]);
     expect((await ledger.records()).items.map((record) => record.id)).toEqual([kept.id]);
     expect((await ledger.store.blobs()).length).toBe(1);
@@ -144,9 +146,10 @@ describe.each(storeKinds)("embedded Ledger on the %s store", (kind) => {
     expect(squeezed.overBudget).toBe(true);
     expect((await ledger.activity()).items.map((item) => item.activity.type)).toEqual(["gap"]);
     expect((await ledger.records()).items).toHaveLength(1);
-    // Later events continue the numbering after everything that was removed.
+    // Later entries continue after everything that was removed, so a reader's position stays good.
+    const last = await ledger.store.last();
     await ledger.append([{ activity: edit(["src/after.ts"]) }]);
-    expect((await ledger.status()).vector).toEqual({ [ledger.replica]: 10 });
+    expect((await entriesOf(ledger)).at(-1)?.position).toBe(last + 1);
   });
 
   it("leaves nothing behind when a commit is refused", async () => {
@@ -154,10 +157,13 @@ describe.each(storeKinds)("embedded Ledger on the %s store", (kind) => {
     const ledger = await openTestLedger({ store });
     await ledger.append([{ activity: edit(["src/a.ts"]) }]);
     const before = await visible(ledger);
-    const [event] = await store.events(ledger.replica, 0, 1);
-    await expect(
-      store.commit({ generation: (await store.generation()) - 1, events: [{ ...event!, seq: 8 }], meta: { note: "no" } }),
-    ).rejects.toMatchObject({ code: "store-conflict" });
+    const other = await openTestLedger();
+    await other.append([{ activity: edit(["src/b.ts"]) }]);
+    const [event] = (await eventsOf(other)) as [LedgerEvent];
+    await expect(store.commit({ generation: (await store.generation()) - 1, events: [event], meta: { note: "no" } })).rejects.toMatchObject({ code: "store-conflict" });
+    // One bad event takes the rest of its batch with it.
+    const [known] = (await eventsOf(ledger)) as [LedgerEvent];
+    await expect(store.commit({ generation: await store.generation(), events: [event, known], meta: { note: "no" } })).rejects.toThrow();
     expect(await store.meta("note")).toBeUndefined();
     expect(await visible(ledger)).toEqual(before);
   });
@@ -246,32 +252,28 @@ describe("the file store", () => {
   });
 });
 
-describe("withheld ranges", () => {
-  const replica = "rep_00000000000000000000000000";
-  const hash = (seq: number): string => String(seq).padStart(shortHashLength, "0");
-  /** Link of each place, worked out once. */
-  const links = [""];
-  for (let seq = 1; seq <= 2_500; seq += 1) links.push(linkAfter(links[seq - 1], hash(seq)));
-  const range = (first: number, last: number, reason: "erased" | "expired"): LedgerWithheldRange => {
-    const places = Array.from({ length: last - first + 1 }, (_, index) => first + index);
-    return {
-      replica, first, last, reason, from: links[first - 1]!, hashes: places.map(hash).join(""),
-      ...(reason === "erased" ? { ids: places.map((seq) => `evt_${String(seq).padStart(26, "0")}`) } : {}),
-    };
-  };
-
-  it("never overlap, and an erasure wins", () => {
-    expect(mergeRanges([range(1, 20, "expired"), range(5, 10, "erased"), range(7, 8, "erased"), range(21, 21, "expired")])).toEqual([
-      range(1, 4, "expired"),
-      range(5, 10, "erased"),
-      range(11, 21, "expired"),
-    ]);
-  });
-
-  it("split into bounded rows that keep every event's hash", () => {
-    const rows = mergeRanges(Array.from({ length: 2_500 }, (_, index) => range(index + 1, index + 1, "erased")));
-    expect(rows).toEqual([range(1, 1_000, "erased"), range(1_001, 2_000, "erased"), range(2_001, 2_500, "erased")]);
-    expect(rangeLink(rows[2]!, 2_500)).toBe(links[2_500]);
-    expect(sliceRange(rows[1]!, 1_500, 1_600)).toEqual(range(1_500, 1_600, "erased"));
+describe.each(storeKinds)("the parts of a history on the %s store", (kind) => {
+  it("add up to the same whatever order it was written in", async () => {
+    const time = new TestTime();
+    const store = await openStore(kind);
+    const ledger = await openTestLedger({ store, now: time.now });
+    for (let day = 0; day < 4; day += 1) {
+      await ledger.append([{ activity: edit([`src/${day}.ts`], { ...agent, thread: `thread-${day}`, session: `session-${day}` }), patches: { [`src/${day}.ts`]: `+${day}\n` } }]);
+      await ledger.addReceipt(receipt(`Work ${day}`, { origin: human }));
+      time.advance(86_400_000);
+    }
+    await ledger.erase({ sessions: ["session-1"], reason: "Requested" });
+    await maintainLedger(ledger, { activityDays: 3 });
+    // Worked out again from the entries alone.
+    const expected = new Map<string, string>();
+    for (const { id, event } of await entriesOf(ledger)) {
+      const part = entryPart(id, event);
+      expected.set(part, sumText(addId(parseSum(expected.get(part) ?? sumText(emptySum)), id)));
+      expect(await store.idsIn(part)).toContain(id);
+      for (const name of event ? eventNames(event.body) : []) expect((await store.named(name)).map((item) => item.id)).toContain(id);
+    }
+    expect(Object.fromEntries([...(await store.parts())].map(([part, sum]) => [part, sumText(sum)]))).toEqual(Object.fromEntries(expected));
+    expect([...expected.keys()].filter((part) => part.startsWith("d"))).toHaveLength(2);
+    expect(await visible(await copyOf(ledger, { now: time.now }))).toEqual(await visible(ledger));
   });
 });

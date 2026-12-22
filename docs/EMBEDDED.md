@@ -13,8 +13,8 @@ Markdown workflow in the rest of these docs is unchanged and does not use it.
 | Mode | Source of truth | Used by |
 | --- | --- | --- |
 | Repository | Markdown under `.ledger/`, in Git | the CLI, MCP server, and reader |
-| Embedded | an append-only event log in one file | an application on one computer |
-| Connected | the same log, with a host that every computer syncs with | an application on several computers |
+| Embedded | a set of events in one file | an application on one computer |
+| Connected | the same set, with a host that every computer syncs with | an application on several computers |
 
 Records move between them. `importRepository` reads a repository's Markdown
 into an embedded Ledger, and `exportRepository` writes an embedded Ledger as
@@ -75,10 +75,16 @@ they accompany. Running it again updates the same receipts. It replaces only
 what it observed: a title, reason, or decision that a person or agent wrote
 stays as written.
 
-A check counts for a receipt only when it ran after the last edit to that work.
-A test that passed before the final change proves nothing about it.
+A check counts for a receipt only when all of it ran after the last edit to that
+work, so give commands their `durationMs`. A test that began before the final
+change proves nothing about it.
 
 `annotateReceipt` adds the explanation, during the work or after it.
+
+Several computers can sum up one conversation, or see the same commit. Each
+replaces only what rests on activity it can see and adds to the rest, so they
+settle on the same receipts. When a pulled commit got a receipt before the one
+from the conversation that made it arrived, the conversation's own replaces it.
 
 ## Observed, authored, or inferred
 
@@ -129,9 +135,10 @@ rebuilt on open when its format changes.
 
 `maintainLedger` applies retention: `activityDays`, `detailDays` for patches and
 output, and `maxBytes`. When space runs out, the oldest detail goes first, then
-the oldest activity. Pass the `acknowledged` value from the last sync and
-nothing the host does not have is removed. `overBudget` is true when records
-alone exceed the limit.
+the oldest activity. Each computer decides for itself how long to keep activity,
+and is not sent what it would drop again. After the first sync, nothing the host
+would still take is removed; pass `keepUnsent` to wait for that first sync too.
+`overBudget` is true when records alone exceed the limit.
 
 Patches and output are stored once per distinct content and compressed.
 
@@ -163,9 +170,9 @@ was recording are gone, and Ledger says so instead of looking complete.
 
 ## Sync
 
-Each replica writes its own log, numbered from 1 without holes. A replica
-knows exactly what it is missing, and syncing is a matter of sending the rest.
-An event's id and content never change. Its place in a log can.
+A history is a set of events. An event's id is a hash of what it says, so two
+computers that hold the same id hold the same event, wherever it came from, and
+bringing two copies level means that each gets what it lacks.
 
 ```ts
 import { createSyncHost, syncLedger } from "@kylebegeman/ledger/sync";
@@ -174,45 +181,55 @@ import { createSyncHost, syncLedger } from "@kylebegeman/ledger/sync";
 const host = createSyncHost(hostLedger);
 app.post("/pull", (request) => host.pull(request.body));
 app.post("/push", (request) => host.push(request.body, permissionsOf(request.user)));
-app.post("/links", (request) => host.links(request.body));
+app.post("/compare", (request) => host.compare(request.body));
 
 // On each computer:
-const report = await syncLedger(ledger, { pull, push, links });
-if (!report.complete) warn(report);
+const report = await syncLedger(ledger, { pull, push, compare });
+if (!report.complete) warn(report.rejected);
 ```
 
+Each side first sends what is new since last time. Then both add up what they
+hold. When the sums agree, the sync is done, which is almost always. When they
+do not, the two list the parts that differ and send what is missing.
+
+- **It checks the result, not the way there.** A lost message, a cloned disk, a
+  host restored from a backup, and an old bundle all show as a different sum,
+  and all are settled the same way. A computer never has to know what happened
+  to it.
 - **Interruption is safe.** Pages can be lost, repeated, or delayed. Applying
   one twice changes nothing.
 - **Order does not matter.** Every view is a function of the set of events, so
   replicas with the same events show the same records, statuses, and labels.
-- **Missing history is refused.** Events after a hole are not accepted, and the
-  hole is reported in `gaps`. One replica that cannot continue does not hold up
-  the others, and `complete` is false whenever something was left out.
-- **Altered events are refused.** Each carries a hash of its content and a link
-  to everything before it. Hashes catch damage and mix-ups. They do not prove
-  who wrote something, so the host has to know its clients.
-- **Copied replicas repair themselves.** When a disk is cloned or an old backup
-  restored, two copies can put different events in the same places. The next
-  sync finds where they part. The host's events keep the places, and the
-  client's move to a log of their own and are sent as well, whoever wrote them.
-  Every computer that holds the moved events gives that log the same id, so
-  none are sent twice. A host restored from a backup gets its lost history back
-  from its clients the same way. The report lists what moved in `moved`.
+- **One bad event holds up nothing else.** It is listed in `rejected` with the
+  reason, `complete` is false until it goes through, and every sync tries again.
 - **Clocks may disagree.** Events are ordered by a hybrid logical clock. One
   from more than five minutes ahead is kept but cannot move other clocks.
+- **A host can have a host.** Any copy can serve others and sync with another.
 
-`push` takes what a client may do: the `replicas` it may write for, or `any`,
-and whether it may send `erasures`. Decide both from who signed in, not from
-the page. A computer whose events moved also needs `any`, because they go to a
-new log. A client limited to its own replicas cannot pass on history it holds
-for another computer, such as a bundle restored from one that was lost. A
-refused erasure stops that client's later history too, so let a client erase
-only when the host accepts it.
+`push` takes what a client may do: whether it may send `erasures`. Decide that
+from who signed in, not from the page.
+
+### What a client can and cannot do
+
+Any client can add events. None can change or remove what is there: another
+event under the same id does not match it and is refused, and a client without
+`erasures` cannot erase, or claim that an event was erased elsewhere. Work on
+one page is bounded whatever it holds.
+
+Hashes do not prove who wrote something. A client can add events that claim to
+come from anyone, judge records wrongly, or claim a record's number with an
+early date. So sign clients in and give access only to computers you trust with
+the history. What a broken or hostile one wrote can be taken out again with
+`erase({ events })`.
+
+### Concurrent edits
 
 When two computers edit one record, fields that only one of them changed merge,
 and lists such as areas and invariants combine. A field both changed shows the
 later value and is listed in `conflicts` with every candidate. `revise` then
 requires a choice for it, so an unrelated edit cannot settle it by accident.
+Values that consolidation wrote are not a disagreement: they give way to what
+someone wrote.
 
 Records have global ids. Labels such as `R12` are for people. If two computers
 hand out one number while offline, the earlier claim keeps it and the other
@@ -234,9 +251,12 @@ erased conversation, the revisions written after it go too. Earlier ones stay.
 `activityPaths` erases recorded edits of matching files; receipts that list
 such a file keep its name, and `records` erases those.
 
-What remains is a place in the log, the event's id, and a short hash. Events
-are salted, so the hash cannot be used to guess the content. Stores rewrite their file to clear
-the text, and finish that on the next open if it was interrupted.
+`events` erases single events by id.
+
+What remains is the event's id. It covers a random value that is erased with the
+content, so it cannot be used to guess what the event said. Stores rewrite their
+file to clear the text. If that was interrupted, or another process was reading
+the file, the next erasure, `maintainLedger`, or open finishes it.
 
 Erasure cannot reach a bundle or export that was already made.
 

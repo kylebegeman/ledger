@@ -9,7 +9,8 @@ import type { LedgerFileChange } from "../../src/embedded/model.js";
 import { classifyCommand, classifyPath } from "../../src/embedded/policy.js";
 import { areaOf, LedgerRecorder, symbolsFromPatch } from "../../src/embedded/recorder.js";
 import { redactSecrets } from "../../src/embedded/redact.js";
-import { agent, human, openTestLedger, temporaryDirectory, TestTime } from "./support.js";
+import { localTransport, syncLedger } from "../../src/embedded/synchronize.js";
+import { agent, eventsOf, human, openTestLedger, temporaryDirectory, TestTime } from "./support.js";
 
 const modified = (...paths: readonly string[]): readonly LedgerFileChange[] =>
   paths.map((file) => ({ path: file, kind: "modified", additions: 2, deletions: 1 }));
@@ -74,7 +75,7 @@ describe("secret redaction", () => {
     await recorder.command({ text: `deploy --token ${secret}`, exitCode: 1, output: `bad token ${secret}` });
     await recorder.request(`Use ${secret}`);
     await annotateReceipt(ledger, { origin: agent, title: "Deploy", why: [`Because ${secret}`] });
-    const events = await ledger.store.events(ledger.replica, 0, 100);
+    const events = await eventsOf(ledger);
     expect(events).toHaveLength(6);
     expect(JSON.stringify(events)).not.toContain(secret);
     for (const { hash } of await ledger.store.blobs()) expect(await ledger.blobText(hash)).not.toContain(secret);
@@ -204,6 +205,131 @@ describe("consolidation", () => {
     expect(receipt?.fields).toMatchObject({ outcome: "attempted" });
     expect(receipt?.fields.verification).toBeUndefined();
     expect(receipt?.truth.status).toBe("unverified");
+  });
+
+  it("does not count a check that was already running when the last edit was made", async () => {
+    const time = new TestTime();
+    const ledger = await openTestLedger({ now: time.now });
+    const work = session(ledger, time, "run-1");
+    await work.edit("src/a/one.ts");
+    time.advance(30_000);
+    await work.edit("src/a/one.ts");
+    time.advance(30_000);
+    await work.recorder.command({ text: "npm test", exitCode: 0, durationMs: 60_000 });
+    expect((await consolidateSession(ledger, { session: "session-1" }))[0]).toMatchObject({ truth: { status: "unverified" } });
+    await work.recorder.command({ text: "npm test", exitCode: 0, durationMs: 20_000 });
+    expect((await consolidateSession(ledger, { session: "session-1" }))[0]?.truth.status).toBe("confirmed");
+  });
+
+  it("gives every unit of work a receipt of its own, and writes nothing twice", async () => {
+    const time = new TestTime();
+    const ledger = await openTestLedger({ now: time.now });
+    await session(ledger, time, "run-1").edit("src/auth/a.ts", "src/auth/b.ts", "test/t1.ts", "test/t2.ts", "test/t3.ts");
+    await consolidateSession(ledger, { session: "session-1" });
+    // Now the tests join other work, and what is left starts with the same edit.
+    await session(ledger, time, "run-2").edit("src/cache/x.ts", "src/cache/y.ts", "src/cache/z.ts");
+    const receipts = await consolidateSession(ledger, { session: "session-1" });
+    expect(new Set(receipts.map((item) => item.id)).size).toBe(2);
+    expect(receipts.flatMap((item) => item.fields.files ?? []).sort()).toEqual(["src/auth/a.ts", "src/auth/b.ts", "src/cache/x.ts", "src/cache/y.ts", "src/cache/z.ts", "test/t1.ts", "test/t2.ts", "test/t3.ts"]);
+    const last = await ledger.store.last();
+    for (let run = 0; run < 5; run += 1) await consolidateSession(ledger, { session: "session-1" });
+    expect(await ledger.store.last()).toBe(last);
+  });
+
+  it("counts edits as committed by a merge, and by a commit too large to list", async () => {
+    const time = new TestTime();
+    const ledger = await openTestLedger({ now: time.now });
+    const work = session(ledger, time, "run-1");
+    await work.edit("src/a/conflict.ts");
+    // A merge names everything it brings in. Only the file someone edited for it is their work.
+    await work.recorder.commits([{ sha: "b".repeat(40), subject: "Merge main", parents: ["1".repeat(40), "2".repeat(40)], files: modified("src/a/conflict.ts", "src/b/theirs.ts"), at: new Date(time.now()).toISOString() }]);
+    time.advance(1_000);
+    const files = Array.from({ length: 1_200 }, (_, index) => `src/big/f${index}.ts`);
+    await work.edit(...files.slice(0, 700));
+    await work.edit(...files.slice(700));
+    await work.commit("c".repeat(40), "Rename everything", files);
+    await work.recorder.commits([{ sha: "d".repeat(40), subject: "Merge again", parents: ["3".repeat(40), "4".repeat(40)], files: modified("src/b/other.ts"), at: new Date(time.now()).toISOString() }]);
+    const receipts = await consolidateSession(ledger, { session: "session-1" });
+    expect(receipts.map((item) => [item.fields.title, item.fields.outcome, item.fields.activity?.files])).toEqual([
+      ["Merge main", "completed", 1],
+      ["Rename everything", "completed", 1_200],
+    ]);
+  });
+
+  it("leaves one receipt in force for a commit another computer recorded as well", async () => {
+    for (const order of ["pulled after", "recorded first"]) {
+      const time = new TestTime();
+      const [host, mine, theirs] = [await openTestLedger({ now: time.now }), await openTestLedger({ now: time.now, numbering: false }), await openTestLedger({ now: time.now, numbering: false })];
+      const work = new LedgerRecorder(mine, { origin: { ...agent, session: "mine", thread: "mine" } });
+      const other = new LedgerRecorder(theirs, { origin: { ...agent, session: "theirs", thread: "theirs", computer: "desktop" } });
+      const everyone = async (): Promise<void> => {
+        for (const ledger of [mine, theirs, mine]) await syncLedger(ledger, localTransport(host));
+      };
+      await work.request("Speed up uploads");
+      time.advance(1_000);
+      await work.edit({ files: modified("src/up/x.ts") });
+      time.advance(1_000);
+      if (order === "pulled after") await consolidateSession(mine, { session: "mine" });
+      const commit = { sha: "c".repeat(40), subject: "Faster uploads", files: modified("src/up/x.ts"), at: new Date(time.now()).toISOString() };
+      time.advance(1_000);
+      if (order === "recorded first") {
+        await other.commits([commit]);
+        await consolidateSession(theirs, { session: "theirs" });
+        await everyone();
+      }
+      await work.commits([commit]);
+      await consolidateSession(mine, { session: "mine" });
+      if (order === "pulled after") {
+        await other.commits([commit]);
+        await consolidateSession(theirs, { session: "theirs" });
+      }
+      for (let round = 0; round < 2; round += 1) {
+        await everyone();
+        await consolidateSession(theirs, { session: "theirs" });
+        await consolidateSession(mine, { session: "mine" });
+      }
+      await everyone();
+      const inForce = (await host.records({ inForce: true })).items;
+      expect(inForce).toMatchObject([{ conflicts: [], fields: { title: "Faster uploads", outcome: "completed", commits: [commit.sha], request: "Speed up uploads" } }]);
+      expect((await host.records({ conflicted: true })).items).toEqual([]);
+      // It settles: more rounds write nothing.
+      const last = await host.store.last();
+      for (let round = 0; round < 2; round += 1) {
+        await consolidateSession(theirs, { session: "theirs" });
+        await consolidateSession(mine, { session: "mine" });
+        await everyone();
+      }
+      expect(await host.store.last()).toBe(last);
+    }
+  });
+
+  it("asks nobody to choose between two values it wrote itself", async () => {
+    const time = new TestTime();
+    const [host, one, two] = [await openTestLedger({ now: time.now }), await openTestLedger({ now: time.now, numbering: false }), await openTestLedger({ now: time.now, numbering: false })];
+    const work = session(one, time, "run-1");
+    const everyone = async (): Promise<void> => {
+      for (const ledger of [one, two, one]) await syncLedger(ledger, localTransport(host));
+    };
+    await work.edit("src/net/a.ts");
+    await everyone();
+    // The conversation moves between computers, and both sum it up before they sync again.
+    await consolidateSession(two, { session: "session-1" });
+    time.advance(1_000);
+    await work.ask("Retry uploads");
+    await work.edit("src/net/a.ts");
+    await work.run("npm test");
+    await consolidateSession(one, { session: "session-1" });
+    await everyone();
+    const [merged] = (await one.records()).items;
+    expect(merged).toMatchObject({ conflicts: [], fields: { title: "Retry uploads", outcome: "completed" } });
+    await work.edit("src/net/b.ts");
+    expect((await consolidateSession(one, { session: "session-1" }))[0]?.fields.files).toEqual(["src/net/a.ts", "src/net/b.ts"]);
+    // A person's title still wins over both.
+    await two.revise(merged!.id, { title: "Uploads survive a bad network" }, { origin: human });
+    await work.commit("e".repeat(40), "wip", ["src/net/a.ts", "src/net/b.ts"]);
+    await consolidateSession(one, { session: "session-1" });
+    await everyone();
+    expect((await host.records()).items).toMatchObject([{ conflicts: [], fields: { title: "Uploads survive a bad network", commits: ["e".repeat(40)] } }]);
   });
 
   it("never overwrites what someone wrote", async () => {
