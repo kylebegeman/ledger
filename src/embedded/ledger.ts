@@ -482,6 +482,29 @@ export class Ledger {
     });
   }
 
+  /** A setting shared by every replica, or undefined when nobody chose one. */
+  async setting(name: string): Promise<unknown> {
+    return (await this.currentSetting(name)).value;
+  }
+
+  /** Change a setting for every replica that syncs. Two concurrent changes settle on the later one. */
+  async setSetting(name: string, value: unknown, options: { readonly origin: LedgerOrigin }): Promise<void> {
+    await this.transact(async () => {
+      const current = await this.currentSetting(name);
+      if (current.events.length > 0 && canonicalJson(current.value) === canonicalJson(value)) return;
+      const answers = current.events.slice(0, maxAnswers);
+      await this.write([{ body: { kind: "setting", name, value, by: options.origin, ...(answers.length > 0 ? { answers } : {}) } }]);
+    });
+  }
+
+  private async currentSetting(name: string): Promise<{ readonly value: unknown; readonly events: readonly string[] }> {
+    const events = (await this.store.about(`setting:${name}`)).filter((event) => event.body.kind === "setting");
+    const answered = new Set(events.flatMap((event) => (event.body.kind === "setting" ? (event.body.answers ?? []) : [])));
+    const open = events.filter((event) => !answered.has(eventId(event)));
+    const latest = open.at(-1);
+    return { value: latest?.body.kind === "setting" ? latest.body.value : undefined, events: open.map(eventId).reverse() };
+  }
+
   /**
    * Erase history here and on every replica that syncs, including events that
    * have not arrived yet. A host refuses erasures from clients it does not

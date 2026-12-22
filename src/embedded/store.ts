@@ -137,6 +137,8 @@ export function eventSubject(body: LedgerEventBody): string {
       return body.assessment.target;
     case "erasure":
       return "erasure";
+    case "setting":
+      return `setting:${body.name}`;
     case "activity":
       return body.activity.key ? `key:${body.activity.key}` : "";
   }

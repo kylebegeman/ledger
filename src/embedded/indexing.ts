@@ -166,7 +166,7 @@ export async function projectAll(
       const subject = eventSubject(event.body);
       if (subject === opaqueSubject) continue;
       if (event.body.kind !== "activity") {
-        if (event.body.kind !== "erasure") records.add(subject);
+        if (isRecordId(subject)) records.add(subject);
       } else if (!subject) {
         rows.push(activityIndexRow(event));
       } else {
@@ -297,7 +297,9 @@ export class ErasureFilter {
 
   /** Whether an event's own content must go. `erasedDescendants` finds what was built on it. */
   matches({ body }: Pick<LedgerEvent, "body">): boolean {
-    if (this.empty || body.kind === "erasure") return false;
+    // A setting says nothing about the conversation it was made in, and losing one could start
+    // recording something that was excluded.
+    if (this.empty || body.kind === "erasure" || (body.kind === "setting" && isUnderstood(body))) return false;
     // A body this version cannot read may still say which conversation it came from.
     if (!isUnderstood(body)) return this.mentions(body);
     if (body.kind === "activity") {

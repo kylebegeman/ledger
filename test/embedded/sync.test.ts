@@ -129,6 +129,33 @@ describe("sync", () => {
     expect(await host.record(id)).toMatchObject({ conflicts: [], fields: { title: "Laptop title" }, label: "R1" });
   });
 
+  it("shares settings, and lets the later of two concurrent choices win", async () => {
+    const time = new TestTime();
+    const host = await openTestLedger({ now: time.now });
+    const laptop = await openTestLedger({ now: time.now, numbering: false });
+    const desktop = await openTestLedger({ now: () => time.now() + 80 * 365 * 86_400_000, numbering: false });
+    expect(await laptop.setting("capture")).toBeUndefined();
+    await laptop.setSetting("capture", { exclude: ["private/**"] }, { origin: agent });
+    await syncLedger(laptop, localTransport(host));
+    // This computer's clock is wrong by decades. Its choice wins until someone who saw it changes it.
+    await desktop.setSetting("capture", { exclude: [] }, { origin: human });
+    await syncLedger(desktop, localTransport(host));
+    await syncLedger(laptop, localTransport(host));
+    expect(await laptop.setting("capture")).toEqual({ exclude: [] });
+    await laptop.setSetting("capture", { exclude: ["notes/**"] }, { origin: human });
+    await syncLedger(laptop, localTransport(host));
+    await syncLedger(desktop, localTransport(host));
+    for (const ledger of [host, laptop, desktop]) expect(await ledger.setting("capture")).toEqual({ exclude: ["notes/**"] });
+    // An unchanged choice writes nothing, and erasing its conversation keeps it.
+    const before = (await laptop.status()).vector;
+    await laptop.setSetting("capture", { exclude: ["notes/**"] }, { origin: human });
+    expect((await laptop.status()).vector).toEqual(before);
+    await host.erase({ threads: ["thread-1"], reason: "Deleted" });
+    expect(await host.setting("capture")).toEqual({ exclude: ["notes/**"] });
+    await host.rebuildIndex();
+    expect(await visible(host)).toMatchObject({ records: [] });
+  });
+
   it("gives two offline receipts with one number different labels", async () => {
     const time = new TestTime();
     const host = await openTestLedger({ now: time.now });

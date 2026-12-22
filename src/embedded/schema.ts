@@ -21,6 +21,9 @@ export const maxAnswers = 200;
 /** Highest record number anyone may hand out. */
 export const maxRecordNumber = 1_000_000_000;
 
+/** Largest setting value, as JSON. */
+export const maxSettingBytes = 32 * 1024;
+
 /** Largest canonical event Ledger writes or accepts. */
 export const maxEventBytes = 256 * 1024;
 /** Largest stored patch or output, before compression. */
@@ -198,6 +201,13 @@ const eventBody = z.discriminatedUnion("kind", [
     }),
   }),
   z.looseObject({ kind: z.literal("number"), record: recordText, number: z.number().int().positive().max(maxRecordNumber) }),
+  z.looseObject({
+    kind: z.literal("setting"),
+    name: z.string().regex(/^[a-z][a-z0-9.-]{0,99}$/),
+    value: z.json().refine((value) => JSON.stringify(value).length <= maxSettingBytes, "setting is too large"),
+    by: origin,
+    answers,
+  }),
   z.looseObject({
     kind: z.literal("erasure"),
     erasure: z.looseObject({

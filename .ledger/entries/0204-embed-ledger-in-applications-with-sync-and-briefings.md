@@ -65,6 +65,7 @@ SQLite, file, and memory stores.
 - Truth status follows confirmations, replacements, and reverts, and an agent
   cannot confirm its own claim without observed evidence.
 - Context answers questions with sourced lines inside a token budget.
+- Settings every replica follows, such as excluded paths, sync with the history.
 - `importRepository` and `exportRepository` convert to and from Markdown.
 
 ## Why
