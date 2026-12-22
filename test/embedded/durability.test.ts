@@ -487,6 +487,29 @@ describe("the file store under stress", () => {
     await expect(stat(`${file}.lock`)).rejects.toMatchObject({ code: "ENOENT" });
   });
 
+  it("goes on counting where it was after the file is rewritten", async () => {
+    const file = path.join(await temporaryDirectory(), "ledger.jsonl");
+    const ledger = await openTestLedger({ store: openFileStore({ path: file }) });
+    await ledger.addReceipt(receipt("Kept", { origin: human }));
+    await ledger.append([{ activity: edit(["src/a.ts"]) }]);
+    await ledger.append([{ activity: edit(["src/b.ts"], human) }]);
+    await ledger.erase({ sessions: ["session-1"], reason: "Rewrites the file" });
+    await ledger.transact(() => ledger.putEvents({ events: [], drop: [] }));
+    const before = await entriesOf(ledger);
+    const last = await ledger.store.last();
+    expect(before.map(({ position }) => position)).toEqual([1, 2, 4, 5, 6]);
+    const again = await openTestLedger({ store: openFileStore({ path: file }) });
+    expect(await entriesOf(again)).toEqual(before);
+    // A position is never used twice, even when the entry that had it is gone.
+    const time = new TestTime(Date.now() + 86_400_000);
+    const later = await openTestLedger({ store: openFileStore({ path: file }), now: time.now });
+    await later.append([{ activity: edit(["src/last.ts"], human) }]);
+    time.advance(86_400_000);
+    await maintainLedger(later, { activityDays: 0.5 });
+    const reopened = await openTestLedger({ store: openFileStore({ path: file }), now: time.now });
+    expect(await reopened.store.last()).toBe(last + 1);
+  });
+
   it("shows everything after another process rewrote the file", async () => {
     const file = path.join(await temporaryDirectory(), "ledger.jsonl");
     const time = new TestTime();
@@ -817,6 +840,27 @@ describe("erased content", () => {
     }
   });
 
+  it("takes a revision written from it at once, whichever arrives first", async () => {
+    const shared = { ...agent, thread: "thread-2", session: "session-2" };
+    const writer = await openTestLedger({ numbering: false });
+    const record = await writer.addReceipt(receipt("Private words", { origin: agent }));
+    await writer.revise(record.id, { areas: ["ui"] }, { origin: shared });
+    const page = await readPage(writer);
+    const [parent, child] = page.events as [LedgerEvent, LedgerEvent];
+    // The erased parent is known, and the child arrives.
+    const knows = await openTestLedger();
+    await applyPage(knows, { ...page, events: [], erased: [parent.id] });
+    expect(await applyPage(knows, { ...page, events: [child] })).toMatchObject({ applied: 0, erased: 1 });
+    // The child is there, and word of the erased parent arrives.
+    const holds = await openTestLedger();
+    await applyPage(holds, { ...page, events: [child] });
+    expect(await applyPage(holds, { ...page, events: [], erased: [parent.id] })).toMatchObject({ erased: 2 });
+    // Both arrive together, in the order a careless sender chose.
+    const both = await openTestLedger();
+    expect(await applyPage(both, { ...page, events: [child, parent], erased: [parent.id] })).toMatchObject({ applied: 0, erased: 2 });
+    for (const ledger of [knows, holds, both]) expect([await titles(ledger), await digest(ledger)]).toEqual([[], await digest(both)]);
+  });
+
   it("gives its number back to the record that also had it", async () => {
     const time = new TestTime();
     const host = await openTestLedger({ now: time.now });
@@ -852,6 +896,27 @@ describe("events from a newer version", () => {
     expect(await host.erase({ threads: ["thread-7"], reason: "Deleted" })).toMatchObject({ events: 1 });
   });
 
+  it.runIf(hasSqlite)("are filed again once a version that knows them opens the store", async () => {
+    const file = path.join(await temporaryDirectory(), "ledger.db");
+    const ledger = await openTestLedger({ store: await openStore("sqlite", file) });
+    await ledger.append([{ activity: edit(["src/a.ts"], agent, { key: "fact:1" }), patches: { "src/a.ts": "+a\n" } }]);
+    const expected = await visible(ledger);
+    await ledger.close();
+    // An older version stored the same event without knowing what it was.
+    const { DatabaseSync } = process.getBuiltinModule("node:sqlite") as typeof import("node:sqlite");
+    const database = new DatabaseSync(file);
+    const { id, part } = database.prepare("SELECT id, part FROM log").get() as { id: string; part: string };
+    database.exec(`UPDATE log SET part = 'k${id[4]}'; UPDATE parts SET part = 'k${id[4]}' WHERE part = '${part}'; DELETE FROM entries; DELETE FROM terms; DELETE FROM names; UPDATE meta SET value = '0' WHERE key = 'projection'`);
+    database.prepare("INSERT INTO names (name, clock, id) SELECT 'opaque', clock, id FROM log").run();
+    database.close();
+    const upgraded = await openTestLedger({ store: await openStore("sqlite", file) });
+    expect(await visible(upgraded)).toEqual(expected);
+    expect([...(await upgraded.store.parts()).keys()]).toEqual([part]);
+    expect(await upgraded.store.idsIn(part)).toEqual([id]);
+    expect((await upgraded.store.named("opaque")).length + (await upgraded.store.named("key:fact:1")).length).toBe(1);
+    expect((await upgraded.store.blobs())[0]?.referenced).toBe(true);
+  });
+
   it("are erased with what they were built on, name, or belong to", async () => {
     const host = await openTestLedger();
     const [record, fact] = [`rcp_${"1".repeat(26)}`, `knw_${"2".repeat(26)}`];
@@ -871,7 +936,58 @@ describe("events from a newer version", () => {
   });
 });
 
+describe("a copy with a horizon", () => {
+  it("takes no activity from before it, but every record", async () => {
+    const time = new TestTime();
+    const writer = await openTestLedger({ now: time.now });
+    await writer.append([{ activity: edit(["src/old.ts"]) }]);
+    await writer.addReceipt(receipt("Old work"));
+    const copy = await openTestLedger({ now: time.now });
+    await copy.append([{ activity: edit(["src/older.ts"]) }]);
+    time.advance(10 * 86_400_000);
+    await copy.append([{ activity: edit(["src/also-old.ts"]) }]);
+    time.advance(10 * 86_400_000);
+    await maintainLedger(copy, { activityDays: 5 });
+    expect(await applyPage(copy, await readPage(writer))).toMatchObject({ applied: 2, expired: 1 });
+    expect([await titles(copy), await paths(copy)]).toEqual([["Old work"], []]);
+  });
+
+  it("does not believe one that was set while its clock was wrong", async () => {
+    let time = Date.parse("2099-01-01T00:00:00Z");
+    const copy = await openTestLedger({ now: () => time });
+    await copy.append([{ activity: edit(["src/future.ts"]) }]);
+    time += 86_400_000;
+    await maintainLedger(copy, { activityDays: 0.5 });
+    time = Date.parse("2026-12-01T09:00:00Z");
+    const store = copy.store;
+    const close = store.close.bind(store);
+    store.close = async () => undefined;
+    await copy.close();
+    store.close = close;
+    const fixed = await openTestLedger({ store, now: () => time });
+    const writer = await openTestLedger({ now: () => time, numbering: false });
+    await writer.append([{ activity: edit(["src/now.ts"]) }]);
+    await syncLedger(writer, localTransport(fixed));
+    expect(await paths(fixed)).toEqual(["src/now.ts"]);
+    expect(await syncLedger(writer, localTransport(fixed))).toMatchObject({ complete: true, pushed: 0 });
+    expect((await fixed.status()).expiredBefore).toBeUndefined();
+  });
+});
+
 describe("recording at the edges", () => {
+  it("does not take a check for observed because someone says so", async () => {
+    const ledger = await openTestLedger();
+    const [passed, failed] = await ledger.append([{ activity: check("npm test", "passed") }, { activity: check("npm run lint", "failed") }]);
+    const verified = async (activity: string): Promise<string> => {
+      const made = await ledger.addReceipt(receipt("Claimed", { verification: [{ command: "npm test", outcome: "passed", activity }] }));
+      return made.truth.status;
+    };
+    expect([await verified("made-up"), await verified(failed!), await verified(passed!)]).toEqual(["unverified", "unverified", "confirmed"]);
+    // Editing a receipt later does not turn a claim into evidence either.
+    const plain = await ledger.addReceipt(receipt("Plain"));
+    expect((await ledger.revise(plain.id, { verification: [{ command: "npm test", outcome: "passed", activity: failed! }] }, { origin: agent })).truth.status).toBe("unverified");
+  });
+
   it("redacts before it cuts, and in every field that can hold a URL", async () => {
     const ledger = await openTestLedger();
     const recorder = new LedgerRecorder(ledger, { origin: agent });
