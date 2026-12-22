@@ -904,7 +904,12 @@ YAML parser.
   rebuild the whole index. Both depend only on the set of events. A randomized
   test syncs several replicas in different orders and compares them, and
   compares the incremental index with a rebuilt one. `LEDGER_SEEDS=1000-2000`
-  makes it search longer.
+  makes it search longer. Another one does the same for records that judge each
+  other, with `TRUTH_SEEDS`: a change is only followed to the records it makes a
+  difference for, so that has to match an index built from nothing.
+- `receipt.ts` says which receipt fields consolidation observes, when they become
+  somebody's own, and which checks count. The engine, the merge of concurrent
+  edits, and consolidation all follow it.
 - `ledger.ts` is the engine: writes, queries, erasure, and one writer at a time.
 - `exchange.ts` reads and applies sync pages, and compares sums. Positions in a
   store tell a sync what is new, and are only a shortcut: equal sums decide that
@@ -914,7 +919,11 @@ YAML parser.
   limits size, and `repository.ts` converts to and from Markdown records. A copy
   remembers expired activity as one clock, the horizon, instead of event by
   event. `CONSOLIDATE_SEEDS=1-2000` searches longer for computers that disagree
-  about receipts.
+  about receipts, never stop writing them, or count a check that came too early.
+  In `consolidate.ts`, whoever still holds all the activity behind a receipt
+  replaces what it observed, and everyone else only adds. Anything a receipt is
+  worked out from has to be in its `evidence`, or a computer that lost it would
+  take its own view for the complete one.
 
 `entry/` holds the five public entry points. `ledger memory` is a thin set of
 operations over them with `workspace: "none"`, which keeps commands that take

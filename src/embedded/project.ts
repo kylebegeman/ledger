@@ -149,7 +149,7 @@ const settledFields: Readonly<Record<string, (values: readonly unknown[], revisi
   editedAt: (values) => [...(values as readonly string[])].sort().at(-1),
   activity: (values) =>
     (values as readonly Readonly<Record<string, number>>[]).reduce((most, counts) =>
-      Object.fromEntries([...new Set([...Object.keys(most), ...Object.keys(counts)])].map((name) => [name, Math.max(most[name] ?? 0, counts[name] ?? 0)])),
+      Object.fromEntries([...new Set([...Object.keys(most), ...Object.keys(counts)])].map((name) => [name, Math.max(Number(most[name]) || 0, Number(counts[name]) || 0)])),
     ),
 };
 

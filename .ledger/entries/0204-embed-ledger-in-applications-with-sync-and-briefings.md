@@ -145,7 +145,13 @@ embed Ledger with no new dependency.
   take and has not received. A copy never takes activity older than its horizon.
 - Consolidation replaces only what rests on activity it can see, and stops
   writing when nothing new was recorded, on one computer or on several.
-- Consolidation never replaces a statement or title that someone wrote.
+- Consolidation never replaces what someone wrote. `authored` lists the fields
+  that are theirs, and concurrent edits prefer them.
+- A check confirms a receipt only when it began after the last edit to its files.
+- A revision is kept for good, so consolidation writes one only when the receipt
+  would say something else, within a budget per receipt.
+- One receipt that cannot be written does not keep the others from it, and an
+  erased one does not come back.
 - An agent's confirmation without observed evidence never counts, on any
   replica.
 - The entry points bundle into one file that loads nothing beside it.
@@ -157,27 +163,36 @@ embed Ledger with no new dependency.
 
 ## Notes
 
-Three independent reviews shaped this before anyone used it. The first two found
+Four independent reviews shaped this before anyone used it. The first two found
 21 and 12 defects and the third 12 more, among them two ways to lose events
 without any hostile client. Most had one cause: each replica had a numbered log,
 so clones and restored backups put different events in the same places, and
 every fix had to move places and account for the ones that were left. Events are
 now named by their content and a history is only a set, which removed the
-machinery instead of repairing it. D010 records the choice. Each defect has a
-test in `test/embedded/`.
+machinery instead of repairing it. D010 records the choice.
+
+The fourth review found that design sound, one way left for an untrusted client
+to erase, and most of its 16 defects in consolidation: every later check and pull
+request counted for every earlier receipt, so a long conversation wrote
+permanent revisions without end, a late failure made finished work unverified,
+and one bad receipt stopped all the others. Observed facts and written
+statements now live in separate fields, checks belong to a period, and each
+revision has to be worth keeping. Each defect has a test in `test/embedded/`.
 
 The randomized convergence test had passed at first without ever creating a
 record, later without ever expiring one, and once more after the redesign
 because a sync repairs whatever went wrong before it. It now also compares both
 sides right after every sync, uses a host that is a client of another host,
 replays old bundles, and lets other computers write in between. A second one
-does the same for receipts, and found computers that corrected each other
-forever.
+does the same for receipts, with people who correct them and an independent
+check of what counts as tested. It found computers that corrected each other
+forever, again after the rewrite, in ways no written test had. A third compares
+records that judge each other with an index built from nothing.
 
-On an M-series Mac with 60,000 edits and 3,000 receipts in a 144 MB SQLite
-file, recording a turn took 1 ms, a briefing 28 ms, a search 9 ms, a sync with
+On an M-series Mac with 60,000 edits and 3,000 receipts in a 143 MB SQLite
+file, recording a turn took 1 ms, a briefing 16 ms, a search 7 ms, a sync with
 nothing new under 1 ms, and finding and repairing one missing event 2 ms.
-Sending the whole history to an empty host took 14 seconds.
+Sending the whole history to an empty host took 9 seconds.
 
 Redaction found credential-shaped text in about 0.07% of the lines of a
 1.1-million-line codebase, nearly all of it test fixtures.
