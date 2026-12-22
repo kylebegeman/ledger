@@ -72,6 +72,7 @@ export type LedgerEngineEventName =
   | "records-changed"
   | "rebuilt"
   | "rebuild-failed"
+  | "resync"
   | "heartbeat";
 
 export interface LedgerEngineResult {
@@ -96,6 +97,9 @@ interface EngineState {
   readonly token: string | undefined;
   readonly startedAt: number;
   readonly clients: Set<ServerResponse>;
+  /** Recent events, so a client that reconnects gets what it missed. */
+  readonly recentEvents: { readonly id: number; readonly event: LedgerEngineEventName; readonly data: unknown }[];
+  lastEventId: number;
   operationsServed: number;
   readonly log: (line: string) => void;
   readonly logError: (line: string) => void;
@@ -111,6 +115,7 @@ const maxBodyBytes = 1_000_000;
 /** Idle API clients hold keep-alive sockets; give in-flight requests a short window, then cut them. */
 const engineCloseGraceMs = 250;
 const heartbeatMs = 15_000;
+const maxRecentEvents = 256;
 const jsonType = "application/json; charset=utf-8";
 
 /**
@@ -144,6 +149,8 @@ export async function startLedgerEngine(
     token,
     startedAt: Date.now(),
     clients: new Set(),
+    recentEvents: [],
+    lastEventId: 0,
     operationsServed: 0,
     log: options.log ?? ((line) => console.log(line)),
     logError,
@@ -307,7 +314,7 @@ async function handleEngineRequest(
   }
   if (url.pathname === "/events") {
     if (!allowMethods(request, response, ["GET"])) return;
-    openEventStream(state, response);
+    openEventStream(state, request, response);
     return;
   }
   if (url.pathname === "/api/v1" || url.pathname === "/api/v1/") {
@@ -406,7 +413,7 @@ async function handleMcp(
   await state.mcpNode(request, response);
 }
 
-function openEventStream(state: EngineState, response: ServerResponse): void {
+function openEventStream(state: EngineState, request: IncomingMessage, response: ServerResponse): void {
   response.writeHead(200, {
     ...securityHeaders("text/event-stream; charset=utf-8"),
     connection: "keep-alive",
@@ -414,20 +421,50 @@ function openEventStream(state: EngineState, response: ServerResponse): void {
   response.write("retry: 2000\n\n");
   state.clients.add(response);
   response.on("close", () => state.clients.delete(response));
-  writeEvent(response, "ready", {
-    project: state.workspace.config.project,
-    version: state.version,
-    profile: state.profile,
-    startedAt: new Date(state.startedAt).toISOString(),
-  });
+  writeEvent(
+    response,
+    "ready",
+    {
+      project: state.workspace.config.project,
+      version: state.version,
+      profile: state.profile,
+      startedAt: new Date(state.startedAt).toISOString(),
+    },
+    eventStreamId(state, state.lastEventId),
+  );
+  replayEvents(state, request, response);
+}
+
+/**
+ * Send what a reconnecting client missed. When this engine cannot know, because
+ * it restarted or the events are too old, the client is told to reload.
+ */
+function replayEvents(state: EngineState, request: IncomingMessage, response: ServerResponse): void {
+  const header = request.headers["last-event-id"];
+  if (typeof header !== "string" || header === "") return;
+  const [run, last] = header.split("-").map(Number);
+  const known = run === state.startedAt && last !== undefined && Number.isInteger(last) && last <= state.lastEventId;
+  const missed = state.recentEvents.filter((item) => item.id > (last ?? 0));
+  if (!known || missed.length < state.lastEventId - (last ?? 0)) {
+    writeEvent(response, "resync", {}, eventStreamId(state, state.lastEventId));
+    return;
+  }
+  for (const { id, event, data } of missed) writeEvent(response, event, data, eventStreamId(state, id));
+}
+
+function eventStreamId(state: EngineState, id: number): string {
+  return `${state.startedAt}-${id}`;
 }
 
 function broadcast(state: EngineState, event: LedgerEngineEventName, data: unknown): void {
-  for (const client of state.clients) writeEvent(client, event, data);
+  state.lastEventId += 1;
+  state.recentEvents.push({ id: state.lastEventId, event, data });
+  if (state.recentEvents.length > maxRecentEvents) state.recentEvents.shift();
+  for (const client of state.clients) writeEvent(client, event, data, eventStreamId(state, state.lastEventId));
 }
 
-function writeEvent(response: ServerResponse, event: string, data: unknown): void {
-  response.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+function writeEvent(response: ServerResponse, event: string, data: unknown, id: string): void {
+  response.write(`id: ${id}\nevent: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
 }
 
 async function health(state: EngineState): Promise<Record<string, unknown>> {

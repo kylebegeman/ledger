@@ -42,6 +42,15 @@ import {
   searchOperation,
   searchPacketOperation,
 } from "./definitions/retrieval.js";
+import {
+  memoryBriefOperation,
+  memoryExportOperation,
+  memoryHandoffOperation,
+  memoryImportOperation,
+  memorySearchOperation,
+  memoryStatusOperation,
+  memorySyncOperation,
+} from "./definitions/memory.js";
 import { mcpOperation, serveOperation } from "./definitions/server.js";
 import {
   sessionCloseOperation,
@@ -96,6 +105,13 @@ export const ledgerOperationTable = {
   "search-packet": searchPacketOperation,
   "query": queryOperation,
   "packet": packetOperation,
+  "memory.status": memoryStatusOperation,
+  "memory.import": memoryImportOperation,
+  "memory.export": memoryExportOperation,
+  "memory.sync": memorySyncOperation,
+  "memory.brief": memoryBriefOperation,
+  "memory.search": memorySearchOperation,
+  "memory.handoff": memoryHandoffOperation,
   "mcp": mcpOperation,
   "unreleased": unreleasedOperation,
   "release": releaseOperation,

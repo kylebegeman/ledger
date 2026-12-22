@@ -46,6 +46,13 @@ engine; `--local` or `LEDGER_NO_DAEMON=1` runs them in the calling process.
 - [ledger search-packet](#ledger-search-packet)
 - [ledger query](#ledger-query)
 - [ledger packet](#ledger-packet)
+- [ledger memory status](#ledger-memory-status)
+- [ledger memory import](#ledger-memory-import)
+- [ledger memory export](#ledger-memory-export)
+- [ledger memory sync](#ledger-memory-sync)
+- [ledger memory brief](#ledger-memory-brief)
+- [ledger memory search](#ledger-memory-search)
+- [ledger memory handoff](#ledger-memory-handoff)
 - [ledger mcp](#ledger-mcp)
 - [ledger unreleased](#ledger-unreleased)
 - [ledger release](#ledger-release)
@@ -1015,6 +1022,166 @@ omits lower-priority entries to keep context bounded.
 - Prints JSON with `--json`.
 - Reads only.
 - MCP tool `ledger_packet`.
+
+## ledger memory status
+
+Report an embedded Ledger's identity, size, conflicts, and gaps.
+
+```text
+Ledger memory status
+
+Usage:
+  ledger memory status [--store <file>] [--json]
+
+Reports what an embedded Ledger holds. An embedded Ledger is one file kept
+outside the repository, used by applications that record history themselves
+through @kylebegeman/ledger/engine.
+```
+
+| Flag | Value | Description |
+| --- | --- | --- |
+| `--store` | text | Embedded Ledger file. Defaults to LEDGER_STORE. |
+
+- Prints JSON with `--json`.
+- Reads only.
+
+## ledger memory import
+
+Copy this repository's records, or a bundle, into an embedded Ledger.
+
+```text
+Ledger memory import
+
+Usage:
+  ledger memory import [--store <file>] [--repository <identity> | --bundle <file>] [--json]
+
+Without --bundle, reads the Markdown records of the repository in the current
+directory. The repository is only read, and importing again updates the same
+records. --repository names it so that every checkout imports one set of
+records; it defaults to the project directory's name. The store is created
+when it does not exist.
+```
+
+| Flag | Value | Description |
+| --- | --- | --- |
+| `--store` | text | Embedded Ledger file. Defaults to LEDGER_STORE. |
+| `--bundle` | text | Bundle file written by memory export. |
+| `--repository` | text | Repository identity, for example github.com/owner/name. |
+
+- Prints JSON with `--json`.
+- Can write files.
+
+## ledger memory export
+
+Write an embedded Ledger as a bundle or as Markdown records.
+
+```text
+Ledger memory export
+
+Usage:
+  ledger memory export [--store <file>] (--bundle <file> | --markdown <directory>) [--json]
+
+A bundle is a complete, self-checking copy that memory import reads back.
+--markdown writes receipts and knowledge as ordinary Ledger Markdown files
+under .ledger/ in a new directory; individual activity is left out. Existing
+files are never replaced.
+```
+
+| Flag | Value | Description |
+| --- | --- | --- |
+| `--store` | text | Embedded Ledger file. Defaults to LEDGER_STORE. |
+| `--bundle` | text | Bundle file to create. |
+| `--markdown` | text | New directory for Markdown records. |
+
+- Prints JSON with `--json`.
+- Can write files.
+
+## ledger memory sync
+
+Bring two copies of one embedded Ledger level.
+
+```text
+Ledger memory sync
+
+Usage:
+  ledger memory sync --with <file> [--store <file>] [--json]
+
+Exchanges events both ways, so each file ends up with everything. Running it
+again, or after an interruption, is safe. The other file can live on a shared
+or removable drive; a missing one is created as a copy.
+```
+
+| Flag | Value | Description |
+| --- | --- | --- |
+| `--store` | text | Embedded Ledger file. Defaults to LEDGER_STORE. |
+| `--with` | text | The other copy. |
+
+- Prints JSON with `--json`.
+- Can write files.
+
+## ledger memory brief
+
+Collect decisions, constraints, failed approaches, and checks for a task.
+
+```text
+Ledger memory brief
+
+Usage:
+  ledger memory brief [task] [--file <path>] [--budget <tokens>] [--store <file>] [--json]
+
+Every line names the record it comes from. Records that no longer hold are
+left out, and unverified ones say so. An unrelated task gets no briefing.
+```
+
+| Flag | Value | Description |
+| --- | --- | --- |
+| `--store` | text | Embedded Ledger file. Defaults to LEDGER_STORE. |
+| `--file` | text, repeatable | File the task touches (repeatable). |
+| `--budget` | number | Approximate token budget. |
+
+- Prints JSON with `--json`.
+- Reads only.
+
+## ledger memory search
+
+Rank an embedded Ledger's receipts and knowledge against words.
+
+```text
+Ledger memory search
+
+Usage:
+  ledger memory search <words> [--limit <n>] [--store <file>] [--json]
+
+Searches titles, areas, symbols, files, and statements. Records that hold rank above ones that were replaced.
+```
+
+| Flag | Value | Description |
+| --- | --- | --- |
+| `--store` | text | Embedded Ledger file. Defaults to LEDGER_STORE. |
+| `--limit` | number | Maximum results. |
+
+- Prints JSON with `--json`.
+- Reads only.
+
+## ledger memory handoff
+
+Summarize recent work, open work, known problems, and decisions in force.
+
+```text
+Ledger memory handoff
+
+Usage:
+  ledger memory handoff [--store <file>] [--json]
+
+Prints the project's current state for whoever picks it up next.
+```
+
+| Flag | Value | Description |
+| --- | --- | --- |
+| `--store` | text | Embedded Ledger file. Defaults to LEDGER_STORE. |
+
+- Prints JSON with `--json`.
+- Reads only.
 
 ## ledger mcp
 

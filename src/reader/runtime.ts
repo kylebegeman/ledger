@@ -2610,11 +2610,14 @@ if (window.location.protocol === "http:" || window.location.protocol === "https:
   try {
     const liveEvents = new EventSource("events");
     let reloadTimer: ReturnType<typeof setTimeout> | undefined;
-    liveEvents.addEventListener("rebuilt", () => {
+    const reload = () => {
       if (filterStatus) filterStatus.textContent = "Ledger records changed; reloading.";
       clearTimeout(reloadTimer);
       reloadTimer = setTimeout(() => window.location.reload(), 150);
-    });
+    };
+    liveEvents.addEventListener("rebuilt", reload);
+    // The engine sends resync when it cannot say what a reconnecting page missed.
+    liveEvents.addEventListener("resync", reload);
     liveEvents.addEventListener("rebuild-failed", () => {
       if (filterStatus) filterStatus.textContent = "Ledger records changed but failed validation; showing the last good render.";
     });
