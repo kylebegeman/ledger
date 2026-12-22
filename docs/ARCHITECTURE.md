@@ -920,13 +920,19 @@ YAML parser.
   remembers expired activity as one clock, the horizon, instead of event by
   event. `CONSOLIDATE_SEEDS=1-2000` searches longer for computers that disagree
   about receipts, never stop writing them, lose a word, leave a commit without a
-  receipt, or count a check that came too early.
+  receipt, or count a check that came too early. A second simulation in that test
+  knows where each word belongs, what a merge took to the main branch, and what
+  was erased, because every task in it has files of its own.
 - `timeline.ts` replays one conversation's activity and tells its changes apart.
   It depends on nothing else. What it says about a change must not depend on
   activity from before the change began, because another computer can have lost
   that; `unsure` marks where it does. `consolidate.ts` matches the changes to
   receipts and writes them. Whoever still has everything since a change began
-  replaces what was observed, and everyone else only adds.
+  replaces what was observed, and everyone else only adds. The timeline also says
+  which change an explanation is about, and that can change when work is
+  committed in parts. Words then move, by the explanation each one names in its
+  `evidence`: first into the right receipt, then out of the other one, and only
+  on a computer that knows all the work of both.
 
 `entry/` holds the five public entry points. `ledger memory` is a thin set of
 operations over them with `workspace: "none"`, which keeps commands that take

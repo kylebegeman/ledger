@@ -14,10 +14,10 @@ import type {
   LedgerVerificationResult,
 } from "./model.js";
 import { isInForce, type LedgerReceipt } from "./project.js";
-import { authoredFields, consolidator, isConsolidator, joinChecks, observedOutcome, receiptIds, withAuthored } from "./receipt.js";
+import { consolidator, explanationMark, isConsolidator, isExplanation, joinChecks, observedOutcome, receiptIds, titleMark, withAuthored } from "./receipt.js";
 import { areasOf } from "./recorder.js";
 import { clip } from "./text.js";
-import { Timeline, type WorkUnit } from "./timeline.js";
+import { emptyUnit, Timeline, type UncommittedFiles, type WorkUnit } from "./timeline.js";
 
 export interface ConsolidateOptions {
   /** The conversation whose activity to turn into receipts. */
@@ -44,6 +44,7 @@ const maxActivity = 20_000;
 export async function consolidateSession(ledger: Ledger, options: ConsolidateOptions): Promise<readonly LedgerReceipt[]> {
   const view = await SessionView.open(ledger, options);
   const existing = await sessionReceipts(ledger, options.session);
+  await view.learnErased(ledger, existing);
   const assigned = assignReceipts(view, existing);
   const receipts: LedgerReceipt[] = [];
   const written = new Map<WorkUnit, string>();
@@ -56,13 +57,20 @@ export async function consolidateSession(ledger: Ledger, options: ConsolidateOpt
       if (!(error instanceof LedgerError && error.code === "history-erased")) problems.push(error);
     }
   };
-  const applied = new Set(existing.flatMap(({ fields }) => (fields.evidence ?? []).map((item) => item.ref)));
+  const holders = new Map<string, LedgerReceipt[]>();
+  for (const receipt of existing) for (const id of explanationsIn(receipt.fields)) holders.set(id, [...(holders.get(id) ?? []), receipt]);
+  const absorbed = new Set(existing.flatMap(absorbedIds));
+  /** Receipts of work that is still there. */
+  const used = new Set([...assigned].flatMap(([unit, found]) => (unit.edits.length + unit.commits.length > 0 ? found.map((receipt) => receipt.id) : [])));
   for (const [index, unit] of view.timeline.units.entries()) {
     if (index % 10 === 9) await yieldToHost();
     await attempt(async () => {
-      const notes = unit.notes.filter((note) => !applied.has(note.id));
       const known = assigned.get(unit) ?? [];
-      const receipt = known[0] ? await refresh(ledger, view, known[0].id, unit, notes) : await create(ledger, view, unit, notes);
+      const works = unit.edits.length + unit.commits.length > 0;
+      // Words that are in a receipt already stay there, unless this computer sees that it is about other work.
+      const mayTake = (receipt: LedgerReceipt): boolean => receipt.id === known[0]?.id || absorbed.has(receipt.id) || ((works || used.has(receipt.id)) && view.canMove(receipt));
+      const notes = [...unit.notes, ...unit.remarks].filter((note) => (holders.get(note.id) ?? []).every(mayTake));
+      const receipt = known[0] ? await refresh(ledger, view, known[0].id, unit, notes, holders) : await create(ledger, view, unit, notes, holders, absorbed);
       if (!receipt) return;
       for (const other of known.slice(1)) await absorb(ledger, receipt.id, other.id);
       for (const commit of unit.commits) await settleCopies(ledger, unit, receipt.id, commit.activity.commit?.sha as string);
@@ -70,10 +78,10 @@ export async function consolidateSession(ledger: Ledger, options: ConsolidateOpt
       written.set(unit, receipt.id);
     });
   }
-  const used = new Set([...assigned].flatMap(([unit, found]) => (unit.edits.length + unit.commits.length > 0 ? found.map((receipt) => receipt.id) : [])));
   for (const receipt of existing) {
-    if (!used.has(receipt.id) && isInForce(receipt.truth.status)) await attempt(() => settleLeftover(ledger, view, receipt.id, written));
+    if (!used.has(receipt.id) && isInForce(receipt.truth.status) && !isDetached(receipt)) await attempt(() => settleLeftover(ledger, view, receipt.id, written));
   }
+  await attempt(async () => placeWords(ledger, view, await placesOf(ledger, view.timeline.units, written, holders, used), holders));
   // People can still write in a receipt after another one took it in.
   for (const receipt of existing) for (const target of absorbedIds(receipt)) await attempt(() => absorb(ledger, receipt.id, target, true));
   if (problems.length > 0) throw problems[0];
@@ -81,7 +89,7 @@ export async function consolidateSession(ledger: Ledger, options: ConsolidateOpt
 }
 
 /** Files a conversation changed in this checkout and did not commit, as far as the Ledger knows. */
-export async function uncommittedFiles(ledger: Ledger, origin: LedgerOrigin): Promise<{ readonly paths: readonly string[]; readonly since?: string }> {
+export async function uncommittedFiles(ledger: Ledger, origin: LedgerOrigin): Promise<UncommittedFiles> {
   if (origin.session === undefined) return { paths: [] };
   return (await SessionView.open(ledger, { session: origin.session })).timeline.uncommittedIn(origin);
 }
@@ -91,14 +99,23 @@ function isOpen({ fields }: LedgerReceipt): boolean {
   return (fields.commits ?? []).length === 0 && (fields.activity?.edits ?? 0) + (fields.files ?? []).length > 0;
 }
 
+/** Whether somebody said which commits a receipt is about. Then nothing here knows better, and other commits get their own. */
+function isDetached({ fields }: LedgerReceipt): boolean {
+  return fields.authored?.includes("commits") === true;
+}
+
+function explanationsIn({ evidence = [] }: LedgerReceiptFields): readonly string[] {
+  return evidence.flatMap((item) => (item.kind === "activity" && isExplanation(item.note) ? [item.ref] : []));
+}
+
 function absorbedIds({ fields }: LedgerReceipt): readonly string[] {
   return (fields.relations ?? []).flatMap((relation) => (relation.type === "absorbs" ? [relation.target] : []));
 }
 
 /**
  * Match the changes to the receipts this conversation has. A commit goes by its
- * hash. There is one receipt for what is not committed, and once nothing it was
- * made from is left there, the commit that took most of it takes it over. Two
+ * hash. The receipt of what was not committed goes to whichever change most of
+ * its files went into, so its words stay with the work they are about. Two
  * computers can have written several for one change; the first one goes on.
  */
 function assignReceipts(view: SessionView, existing: readonly LedgerReceipt[]): ReadonlyMap<WorkUnit, readonly LedgerReceipt[]> {
@@ -117,25 +134,19 @@ function assignReceipts(view: SessionView, existing: readonly LedgerReceipt[]): 
     if (chosen.length > 0) assigned.set(unit, chosen);
     for (const receipt of chosen) used.add(receipt.id);
   }
-  const owner = new Map<string, WorkUnit>();
-  for (const unit of units) for (const edit of unit.edits) if (!owner.has(edit.id) || unit === open) owner.set(edit.id, unit);
-  const waiting: LedgerReceipt[] = [];
-  for (const receipt of existing.filter((item) => isOpen(item) && !absorbed.has(item.id)).sort(byId)) {
-    const edits = view.editsBehind(receipt.fields);
+  const byFiles = (receipt: LedgerReceipt): WorkUnit | undefined => {
     const files = new Set(receipt.fields.files);
-    const shares = (unit: WorkUnit): number => (edits.length > 0 ? edits.filter((id) => owner.get(id) === unit).length : unit.files.filter((file) => files.has(file)).length);
-    if (open && shares(open) > 0) {
-      waiting.push(receipt);
-      continue;
-    }
-    const [unit] = units.filter((item) => item !== open && item.commits.length > 0 && shares(item) > 0).sort((left, right) => shares(right) - shares(left));
-    if (!unit) continue;
-    assigned.set(unit, [...(assigned.get(unit) ?? []), receipt]);
+    const shares = (unit: WorkUnit): number => unit.files.filter((file) => files.has(file)).length;
+    return open && shares(open) > 0 ? open : units.filter((unit) => unit.commits.length > 0 && shares(unit) > 0).sort((left, right) => shares(right) - shares(left))[0];
+  };
+  for (const receipt of existing.filter((item) => isOpen(item) && !isDetached(item) && !absorbed.has(item.id)).sort(byId)) {
+    const edits = view.editsBehind(receipt.fields);
+    const unit = edits.length > 0 ? view.timeline.busiest(edits, receipt.fields.files) : byFiles(receipt);
+    if (unit) assigned.set(unit, [...(assigned.get(unit) ?? []), receipt]);
   }
-  if (open && waiting.length > 0) assigned.set(open, waiting);
   for (const unit of units.filter((item) => item.edits.length + item.commits.length === 0)) {
     const notes = new Set(unit.notes.map((note) => note.id));
-    const receipt = existing.find(({ fields }) => fields.evidence?.some((item) => notes.has(item.ref)));
+    const receipt = existing.find((item) => !absorbed.has(item.id) && !isOpen(item) && !item.fields.commits && explanationsIn(item.fields).some((id) => notes.has(id)));
     if (receipt) assigned.set(unit, [receipt]);
   }
   return assigned;
@@ -154,13 +165,15 @@ interface Observation {
   readonly pullRequests: readonly string[];
   readonly relations: readonly LedgerRelation[];
   readonly landed: boolean;
+  /** One of its commits was seen there, and not only in a pull request that was merged. */
+  readonly onLandedBranch: boolean;
   readonly verification: readonly LedgerVerificationResult[];
   readonly startedAt: string;
   readonly editedAt?: string;
   readonly completedAt: string;
   readonly activity: LedgerReceiptActivity;
   /** The activity it rests on. */
-  readonly evidence: readonly string[];
+  readonly evidence: readonly LedgerEvidenceRef[];
 }
 
 type Fields = { -readonly [Name in keyof LedgerReceiptFields]: LedgerReceiptFields[Name] };
@@ -170,14 +183,21 @@ const maxRelations = 200;
 const maxEvidence = 100;
 /** Edits it points to, besides the first. */
 const shownEdits = 10;
+/** Marks an edit to the same files that is part of another change. A check has to come after it as well. */
+const otherMark = "part of another change";
 
-async function create(ledger: Ledger, view: SessionView, unit: WorkUnit, notes: readonly LedgerActivityRecord[]): Promise<LedgerReceipt | undefined> {
+async function create(ledger: Ledger, view: SessionView, unit: WorkUnit, notes: readonly LedgerActivityRecord[], holders: Holders, absorbed: ReadonlySet<string>): Promise<LedgerReceipt | undefined> {
+  const [edit] = unit.edits;
   const sha = unit.commits[0]?.activity.commit?.sha;
-  const id = sha === undefined ? await freeId(ledger, view.session, [...unit.edits, ...notes]) : unit.edits.length === 0 ? receiptIds.commit(sha) : receiptIds.committed(view.session, sha);
-  if (id === undefined || ledger.erasures.records.has(id)) return undefined;
-  const same = (await ledger.record(id)) as LedgerReceipt | undefined;
-  if (same && same.fields.origin.session === view.session) return refresh(ledger, view, id, unit, notes);
-  if (unit.edits.length + unit.commits.length === 0) return ledger.addReceipt(view.withoutWork(notes), { id, at: notes.at(-1)?.at });
+  if (sha === undefined && edit === undefined) return writeAlone(ledger, view, notes, holders);
+  const known =
+    sha === undefined
+      ? await freeId(ledger, (times) => receiptIds.open(view.session, `${edit?.id}${times}`), (same) => same.fields.commits === undefined && !absorbed.has(same.id))
+      : await freeId(ledger, (times) => (edit === undefined && times === "" ? receiptIds.commit(sha) : receiptIds.committed(view.session, `${sha}${times}`)), () => true, false);
+  // Its receipt was erased. What was explained since then is still worth keeping.
+  if (known === undefined) return writeAlone(ledger, view, notes, holders);
+  const { id, same } = known;
+  if (same && same.fields.origin.session === view.session) return refresh(ledger, view, id, unit, notes, holders);
   // Another conversation that made the edits says more about a commit than one that only saw it.
   const current = unit.commits.at(-1)?.activity.commit?.sha;
   const other = current !== undefined && unit.edits.length === 0 ? ((await ledger.recordsForCommit(current)).find((receipt) => (receipt.fields.activity?.edits ?? 0) > 0) ?? same) : same;
@@ -186,19 +206,69 @@ async function create(ledger: Ledger, view: SessionView, unit: WorkUnit, notes: 
     const versions = unit.commits.flatMap((commit) => commit.activity.commit?.sha ?? []);
     const news = ({ commits, authored }: LedgerReceiptFields): boolean => !authored?.includes("commits") && versions.some((version) => !commits?.includes(version));
     if (news(other.fields)) await ledger.update(other.id, async ({ fields }) => ({ commits: union((fields as LedgerReceiptFields).commits, versions) }), { origin: consolidator });
-    return notes.length > 0 ? refresh(ledger, view, other.id, unit, notes) : undefined;
+    return notes.length > 0 ? refresh(ledger, view, other.id, unit, notes, holders) : undefined;
   }
   const seen = await view.observe(ledger, unit);
-  const observed = combine({ title: "", outcome: "attempted", origin: seen.origin }, seen, { replace: true, view });
-  const fields = explained(present({ ...observed, authored: [] }), notes, view);
-  return ledger.addReceipt({ ...fields, authored: fields.authored ?? [] }, { id, at: seen.completedAt });
+  const words = withWords({ title: "", outcome: "attempted", origin: seen.origin }, notes, holders);
+  const fields = { ...words.fields, ...combine(words.fields, seen, { replace: true, view, unit }) };
+  const receipt = await ledger.addReceipt({ ...present(fields), authored: [] }, { id, at: seen.completedAt });
+  await writeAlone(ledger, view, words.rest.filter(isNowhere(holders)), holders);
+  return receipt;
 }
 
-/** An id for work that is not committed: from the first thing in it that no other receipt is named after. */
-async function freeId(ledger: Ledger, session: string, items: readonly LedgerActivityRecord[]): Promise<string | undefined> {
-  for (const item of items) {
-    const id = receiptIds.open(session, item.id);
-    if (((await ledger.record(id)) as LedgerReceipt | undefined)?.fields.commits === undefined) return id;
+/** Explanations that belong to no work, or that a receipt has no room for, get a receipt of their own. */
+async function writeAlone(ledger: Ledger, view: SessionView, notes: readonly LedgerActivityRecord[], holders: Holders): Promise<LedgerReceipt | undefined> {
+  let written: LedgerReceipt | undefined;
+  for (let left: readonly LedgerActivityRecord[] = notes; left.length > 0; ) {
+    const first = left[0] as LedgerActivityRecord;
+    const id = receiptIds.open(view.session, first.id);
+    // It was written down before, and somebody erased it or took it out since.
+    if (ledger.erasures.records.has(id) || (await ledger.record(id))) {
+      left = left.slice(1);
+      continue;
+    }
+    const { fields, rest } = withWords(view.withoutWork(left), left, holders);
+    const receipt = await ledger.addReceipt({ ...fields, ...said(fields, view, { ...emptyUnit(), notes: [...left] }), authored: [] }, { id, at: left.at(-1)?.at });
+    written ??= receipt;
+    left = rest;
+  }
+  return written;
+}
+
+/** What the explanations in a receipt that is about no work call it, and how they say it ended. */
+function said(fields: LedgerReceiptFields, view: SessionView, unit: WorkUnit): Partial<LedgerReceiptFields> {
+  const keeps = (name: string): boolean => fields.authored?.includes(name) === true;
+  const named = keeps("title") ? undefined : view.lastSaid(fields, unit, "title");
+  const ended = keeps("outcome") ? undefined : view.lastSaid(fields, unit, "outcome");
+  return {
+    ...(named ? { title: named.activity.explanation?.title as string, evidence: (fields.evidence ?? []).map((item) => markedFor(item, named.id)) } : {}),
+    ...(ended ? { outcome: ended.activity.explanation?.outcome as LedgerReceiptOutcome } : {}),
+  };
+}
+
+/** Which explanation gave a receipt its name is noted, so the name can stay when that explanation expires. */
+function markedFor(item: LedgerEvidenceRef, named: string | undefined): LedgerEvidenceRef {
+  return item.kind === "activity" && isExplanation(item.note) ? { ...item, note: item.ref === named ? titleMark : explanationMark } : item;
+}
+
+/** Most receipts that can have begun with the same edit or commit. */
+const maxNamesakes = 100;
+
+/**
+ * The id a change gets a receipt under, and the receipt that has it already.
+ * One that went on with another part of the same work, or that somebody moved to
+ * other commits, is not in the way. A commit whose receipt was erased gets none.
+ */
+async function freeId(ledger: Ledger, idFor: (times: string) => string, fits: (same: LedgerReceipt) => boolean, afterErasing = true): Promise<{ readonly id: string; readonly same?: LedgerReceipt } | undefined> {
+  for (let times = 0; times < maxNamesakes; times += 1) {
+    const id = idFor(times === 0 ? "" : ` ${times}`);
+    if (ledger.erasures.records.has(id)) {
+      if (!afterErasing) return undefined;
+      continue;
+    }
+    const same = (await ledger.record(id)) as LedgerReceipt | undefined;
+    if (!same) return { id };
+    if (!isDetached(same) && fits(same)) return { id, same };
   }
   return undefined;
 }
@@ -215,37 +285,44 @@ function present<T extends object>(fields: T): T {
  * have news, so computers that kept different things do not keep correcting
  * each other.
  */
-async function refresh(ledger: Ledger, view: SessionView, id: string, unit: WorkUnit, notes: readonly LedgerActivityRecord[]): Promise<LedgerReceipt> {
+async function refresh(ledger: Ledger, view: SessionView, id: string, unit: WorkUnit, notes: readonly LedgerActivityRecord[], holders: Holders): Promise<LedgerReceipt> {
   const { origin } = (unit.edits.at(-1) ?? unit.commits.at(-1) ?? unit.notes.at(-1) ?? { activity: { origin: consolidator } }).activity;
   const at = [...unit.edits, ...unit.commits, ...notes].map((item) => item.at).sort().at(-1);
   const { thread, session, run } = origin;
-  return (await ledger.update(
+  let left: readonly LedgerActivityRecord[] = [];
+  const receipt = (await ledger.update(
     id,
     async (record) => {
       const { fields } = record as LedgerReceipt;
-      const fresh = notes.filter((note) => !fields.evidence?.some((item) => item.ref === note.id));
-      const observed = await observedChanges(ledger, view, record as LedgerReceipt, unit, record.conflicts.length > 0);
-      // An explanation can carry a title of its own, which replaces the one worked out here.
-      const patch = fresh.length > 0 ? { ...observed, ...changesBetween(fields, explained({ ...fields, ...observed }, fresh, view, record.conflicts.map((conflict) => conflict.field))) } : observed;
+      const words = withWords(fields, notes, holders);
+      left = words.rest;
+      const added = changesBetween(fields, words.fields);
+      // When there is something to write anyway, everything else is brought up to date with it.
+      const patch = { ...added, ...(await observedChanges(ledger, view, { ...(record as LedgerReceipt), fields: words.fields }, unit, record.conflicts.length > 0, Object.keys(added).length > 0)) };
       return Object.keys(patch).length > 0 ? patch : undefined;
     },
     { origin: { ...consolidator, thread, session, run }, ...(at === undefined ? {} : { at }) },
   )) as LedgerReceipt;
+  await writeAlone(ledger, view, left.filter(isNowhere(holders)), holders);
+  return receipt;
 }
 
-async function observedChanges(ledger: Ledger, view: SessionView, receipt: LedgerReceipt, unit: WorkUnit, disputed: boolean): Promise<Partial<LedgerReceiptFields>> {
+async function observedChanges(ledger: Ledger, view: SessionView, receipt: LedgerReceipt, unit: WorkUnit, disputed: boolean, anyway = false): Promise<Partial<LedgerReceiptFields>> {
   const { fields } = receipt;
-  if (unit.edits.length + unit.commits.length === 0) return {};
+  if (unit.edits.length + unit.commits.length === 0) return changesBetween(fields, { ...fields, ...said(fields, view, unit) });
   // Several conversations can have seen a commit that none of them made. The first one says what is in it.
   if (fields.origin.session !== view.session) return {};
   // While someone has to choose between two versions, both keep what they have.
   const replace = !disputed && view.holds(fields, unit);
   const files = fields.authored?.includes("files") ? (fields.files ?? []) : replace || unit.exact ? unit.files : union(fields.files, unit.files);
-  const seen = await view.observe(ledger, unit, files, (fields.commits ?? []).filter((sha) => !view.commits.has(sha)));
-  if (!replace && !hasNews(fields, seen)) return withoutStaleChecks(fields, view.lastEditOf(fields.files ?? [], unit)?.at);
-  const next = ledger.sanitize(combine(fields, seen, { replace, view }));
+  const observed = await view.observe(ledger, unit, files, (fields.commits ?? []).filter((sha) => !view.commits.has(sha)));
+  // Somebody who knows more took back that it landed. It takes seeing it on the main branch to say so again.
+  const takenBack = observed.landed && !observed.onLandedBranch && !view.complete && fields.outcome !== "landed" && (await wasLanded(ledger, receipt.id));
+  const seen = takenBack ? { ...observed, landed: false } : observed;
+  if (!replace && !anyway && !hasNews(fields, seen)) return withoutStaleChecks(fields, view.lastEditOf(fields.files ?? [], unit)?.at);
+  const next = ledger.sanitize(combine(fields, seen, { replace, view, unit }));
   const changed = changesBetween(fields, next);
-  return (await isWorthWriting(ledger, receipt, next, Object.keys(changed))) ? changed : {};
+  return anyway || (await isWorthWriting(ledger, receipt, next, Object.keys(changed))) ? changed : {};
 }
 
 /** Whether a computer that no longer sees everything behind a receipt has something to add to it. */
@@ -268,7 +345,7 @@ function withoutStaleChecks(fields: LedgerReceiptFields, edited: string | undefi
 }
 
 /** What a receipt should say. Everything here gives the same result when it is done again, in any order. */
-function combine(fields: LedgerReceiptFields, seen: Observation, { replace, view }: { readonly replace: boolean; readonly view: SessionView }): Fields {
+function combine(fields: LedgerReceiptFields, seen: Observation, { replace, view, unit }: { readonly replace: boolean; readonly view: SessionView; readonly unit: WorkUnit }): Fields {
   const keeps = (name: keyof LedgerReceiptFields): boolean => fields.authored?.includes(name) === true;
   const files = keeps("files") ? (fields.files ?? []) : withinLimits(seen.files);
   const editedAt = replace ? seen.editedAt : latest(fields.editedAt, seen.editedAt);
@@ -281,16 +358,23 @@ function combine(fields: LedgerReceiptFields, seen: Observation, { replace, view
   const areas = keeps("areas") ? (fields.areas ?? []) : areasOf(files).map((area) => area.slice(0, 200));
   const relations = fields.relations ?? [];
   const reverts = keeps("relations") ? [] : seen.relations.filter((relation) => !relations.some((known) => known.type === relation.type && known.target === relation.target));
-  // Explanations and absorbed receipts stay listed, because that is how they are known to be in here.
-  const kept = (fields.evidence ?? []).filter((item) => !isWork(item) || !view.sees(item.ref));
-  const refs = new Map([...kept, ...seen.evidence.map((ref): LedgerEvidenceRef => ({ kind: "activity", ref }))].map((item) => [`${item.kind}:${item.ref}`, item]));
+  // Explanations and absorbed receipts stay listed, because that is how their words are known to be in here.
+  const kept = (fields.evidence ?? []).filter((item) => !isWork(item) || !(view.sees(item.ref) || view.erased.has(item.ref)));
+  // The latest name an explanation gave it. One that expired here is still on the receipt.
+  const named = keeps("title") ? undefined : view.lastSaid(fields, unit, "title");
+  const before = named ? undefined : kept.find((item) => item.note === titleMark && (!replace || !view.sees(item.ref)));
+  const marked = kept.map((item) => markedFor(item, named?.id ?? before?.ref));
+  const refs = new Map([...marked, ...seen.evidence].map((item) => [`${item.kind}:${item.ref}`, item]));
   const verified = observedOutcome({ ...fields, verification, editedAt }) === "passed";
   const counts = [fields.activity, seen.activity].filter((item) => item !== undefined);
   const most = (name: keyof LedgerReceiptActivity): number => Math.max(...counts.map((item) => item[name] ?? 0));
-  const title = seen.subject ?? (request ? clip(request, 100) : `Changes to ${areas.slice(0, 3).join(", ") || "the project"}`);
+  const title = named?.activity.explanation?.title ?? (before ? fields.title : undefined) ?? seen.subject ?? plainTitle(request, areas);
   // Whoever says how far the work got knows better, but not that it reached the main branch since they called it done.
   const said = keeps("outcome") && !(fields.outcome === "completed" && seen.landed);
-  const outcome: LedgerReceiptOutcome = seen.landed || fields.outcome === "landed" ? "landed" : commits.length > 0 || verified ? "completed" : "attempted";
+  // How far an explanation says it got holds until the work goes on.
+  const told = view.lastSaid(fields, unit, "outcome")?.activity.explanation?.outcome;
+  const landed = seen.landed || (fields.outcome === "landed" && !(replace && view.complete));
+  const outcome: LedgerReceiptOutcome = landed ? "landed" : (told ?? (commits.length > 0 || verified ? "completed" : "attempted"));
   return {
     title: keeps("title") ? fields.title : title,
     outcome: said ? fields.outcome : outcome,
@@ -310,6 +394,11 @@ function combine(fields: LedgerReceiptFields, seen: Observation, { replace, view
     completedAt: latest(fields.completedAt, seen.completedAt),
     activity: replace ? seen.activity : { edits: most("edits"), commands: most("commands"), files: most("files"), additions: most("additions"), deletions: most("deletions") },
   };
+}
+
+/** What work is called that nobody named. */
+function plainTitle(request: string | undefined, areas: readonly string[] = []): string {
+  return request ? clip(request, 100) : `Changes to ${areas.slice(0, 3).join(", ") || "the project"}`;
 }
 
 /** The fields that would say something else. */
@@ -341,7 +430,7 @@ async function isWorthWriting(ledger: Ledger, { id, fields }: LedgerReceipt, nex
   if (changed.length === 0) return false;
   // What would mislead is corrected at once, and what happens to a receipt only a few times is always written.
   if (observedOutcome(fields) === "passed" && observedOutcome(next) !== "passed") return true;
-  if (changed.includes("commits") || (changed.includes("outcome") && next.outcome === "landed")) return true;
+  if (changed.includes("commits") || (changed.includes("outcome") && next.outcome === "landed" && !(await wasLanded(ledger, id)))) return true;
   if (Date.parse(next.completedAt ?? "") - Date.parse(fields.completedAt ?? "") >= dayMs) return true;
   const results = ({ verification = [] }: LedgerReceiptFields): string => verification.map((item) => `${item.command}\n${item.outcome}`).sort().join("\n");
   const tells = changed.some((name) => !quietFields.includes(name) && (name !== "verification" || results(fields) !== results(next)));
@@ -349,6 +438,10 @@ async function isWorthWriting(ledger: Ledger, { id, fields }: LedgerReceipt, nex
   const size = JSON.stringify(next).length;
   const spent = (await ledger.revisions(id)).reduce((sum, revision) => sum + (isConsolidator(revision.by) ? JSON.stringify(revision.fields).length : 0), 0);
   return spent + size <= freeBytes + revisionsWorth * size;
+}
+
+async function wasLanded(ledger: Ledger, id: string): Promise<boolean> {
+  return (await ledger.revisions(id)).some(({ fields }) => "outcome" in fields && fields.outcome === "landed");
 }
 
 function latest(left: string | undefined, right: string | undefined): string | undefined {
@@ -376,11 +469,12 @@ async function settleLeftover(ledger: Ledger, view: SessionView, id: string, wri
   const receipt = (await ledger.record(id)) as LedgerReceipt;
   const { fields } = receipt;
   const edits = view.editsBehind(fields);
-  const units = view.timeline.units.filter((unit) => unit.edits.some((edit) => edits.includes(edit.id)));
-  const [owner] = units.flatMap((unit) => written.get(unit) ?? []);
-  if (owner !== undefined && owner !== id && view.holds(fields)) return absorb(ledger, owner, id);
+  const unit = view.timeline.busiest(edits, fields.files);
+  const owner = unit && written.get(unit);
+  const whole = view.holds(fields) && !(fields.evidence ?? []).some((item) => view.erased.has(item.ref));
+  if (owner !== undefined && owner !== id && whole) return absorb(ledger, owner, id);
   if (!isOpen(receipt)) return;
-  const gone = edits.length > 0 && units.length === 0 && view.holds(fields);
+  const gone = edits.length > 0 && !unit && whole;
   await ledger.update(
     id,
     async (record) => {
@@ -402,18 +496,19 @@ async function settleLeftover(ledger: Ledger, view: SessionView, id: string, wri
  */
 async function settleCopies(ledger: Ledger, unit: WorkUnit, id: string, sha: string): Promise<void> {
   const record = (await ledger.record(id)) as LedgerReceipt;
+  if (!record.fields.commits?.includes(sha)) return;
   if (unit.edits.length > 0 && record.id !== receiptIds.commit(sha)) {
     const spare = (await ledger.record(receiptIds.commit(sha))) as LedgerReceipt | undefined;
-    if (spare && isInForce(spare.truth.status) && (spare.fields.activity?.edits ?? 0) === 0) await absorb(ledger, id, spare.id);
+    if (spare && !isDetached(spare) && isInForce(spare.truth.status) && (spare.fields.activity?.edits ?? 0) === 0) await absorb(ledger, id, spare.id);
   } else if (unit.edits.length === 0 && (record.fields.activity?.edits ?? 0) === 0 && isInForce(record.truth.status)) {
     // Whichever conversation goes on first puts the two together.
-    const made = (await ledger.recordsForCommit(sha)).find((other) => other.id !== id && isInForce(other.truth.status) && (other.fields.activity?.edits ?? 0) > 0);
+    const made = (await ledger.recordsForCommit(sha)).find((other) => other.id !== id && !isDetached(other) && isInForce(other.truth.status) && (other.fields.activity?.edits ?? 0) > 0);
     if (made) return absorb(ledger, made.id, id);
   }
   for (const other of await ledger.linkedFrom(id)) {
     if (other.kind !== "receipt" || !absorbedIds(other).includes(id)) continue;
     // It is in good hands with a receipt of the same commit, unless this conversation has edits of its own to tell about.
-    if (other.fields.commits?.includes(sha) && (unit.edits.length === 0 || other.fields.origin.session === record.fields.origin.session)) continue;
+    if (other.fields.commits?.includes(sha) && ((record.fields.activity?.edits ?? 0) === 0 || other.fields.origin.session === record.fields.origin.session)) continue;
     await ledger.update(other.id, async (now) => ({ relations: (now.fields.relations ?? []).filter((relation) => !(relation.type === "absorbs" && relation.target === id)) }), { origin: consolidator });
   }
 }
@@ -452,7 +547,7 @@ async function absorb(ledger: Ledger, id: string, target: string, again = false)
         // Another conversation can know of later versions of the commit.
         ...(fields.commits?.some((sha) => other.fields.commits?.includes(sha)) ? { commits: union(fields.commits, other.fields.commits ?? []) } : {}),
         relations: [...(words(fields).relations ?? fields.relations ?? []).filter((relation) => relation.target !== id), ...(listed ? [] : [{ type: "absorbs" as const, target }])],
-        evidence: [...(fields.evidence ?? []).filter((item) => !before.includes(item)), { kind: "record" as const, ref: target, note: mark }],
+        evidence: [...(words(fields).evidence ?? fields.evidence ?? []).filter((item) => !before.includes(item)), { kind: "record" as const, ref: target, note: mark }],
       };
       // A receipt that is full cannot take another one in. Both go on then.
       if (merged.relations.length > maxRelations || statementFields.some((name) => (merged[name]?.length ?? 0) > maxStatements)) return undefined;
@@ -478,7 +573,9 @@ function wordsOf(from: LedgerReceiptFields, copied: readonly LedgerReceiptFields
     add<{ readonly option: string }>("alternatives", (item) => item.option),
     add<string>("tags", same),
     add<string>("docs", same),
-    add<LedgerRelation>("relations", same),
+    add<LedgerRelation>("relations", withoutSource),
+    // Where the words of an explanation are, it must not be put in again.
+    add<LedgerEvidenceRef>("evidence", (item) => `${item.kind}:${item.ref}`, (item) => isExplanation(item.note) || (item.kind !== "activity" && item.kind !== "record")),
     add<LedgerVerificationResult>("verification", same, (item) => item.activity === undefined),
   ];
   return (into) => {
@@ -486,57 +583,180 @@ function wordsOf(from: LedgerReceiptFields, copied: readonly LedgerReceiptFields
     const chosen = said.filter((name) => !into.authored?.includes(name));
     // Two people can have named the same work. One name stays, and the other is still something they said about it.
     const spare = said.filter((name) => into.authored?.includes(name)).map((name): LedgerStatement => ({ text: from[name] as string, basis: "authored" }));
+    // An explanation names the work of its own conversation. Elsewhere that name is one more thing it said.
+    const source = from.origin.session === into.origin.session || copied.length > 0 ? undefined : from.evidence?.find((item) => item.note === titleMark);
+    if (source && from.title !== into.title) spare.push({ text: from.title, basis: "authored", evidence: [source.ref] });
+    const own = (["outcome", "areas", "symbols"] as const).filter((name) => !disputed.includes(name) && from.authored?.includes(name) && !into.authored?.includes(name) && copied.length === 0);
     const result = Object.assign(
       {},
       ...lists.map((list) => list(into)),
-      ...chosen.map((name) => ({ [name]: from[name] })),
+      ...[...chosen, ...own].map((name) => ({ [name]: from[name] })),
       from.release !== undefined && into.release === undefined ? { release: from.release } : {},
-      chosen.length > 0 ? { authored: [...new Set([...(into.authored ?? []), ...chosen])].sort() } : {},
+      chosen.length + own.length > 0 ? { authored: [...new Set([...(into.authored ?? []), ...chosen, ...own])].sort() } : {},
     ) as Partial<Fields>;
     return spare.length > 0 ? { ...result, summary: [...(result.summary ?? into.summary ?? []), ...spare] } : result;
   };
 }
 
-const explanationNote = "explanation";
-
 /** Whether evidence is something the work was made of, and not words that were put into the receipt. */
 function isWork({ kind, note }: LedgerEvidenceRef): boolean {
-  return kind === "activity" && note !== explanationNote;
+  return kind === "activity" && !isExplanation(note);
 }
 
-/** Put explanations into a receipt. Each is applied once, and the receipt lists it from then on. */
-function explained(fields: LedgerReceiptFields, notes: readonly LedgerActivityRecord[], view: SessionView, disputed: readonly string[] = []): LedgerReceiptFields {
+/** The receipts each explanation was in when consolidation began. */
+type Holders = ReadonlyMap<string, readonly LedgerReceipt[]>;
+
+/** Words that a receipt has no room for stay in the one they were in. */
+function isNowhere(holders: Holders): (note: LedgerActivityRecord) => boolean {
+  return (note) => !(holders.get(note.id) ?? []).some((receipt) => isInForce(receipt.truth.status));
+}
+
+/** Largest receipt that takes in more words, as JSON. An event may be twice that. */
+const maxWordBytes = 120 * 1024;
+
+/**
+ * Put explanations into a receipt. Each is put in once, and the receipt lists
+ * it from then on, so what someone takes out stays out. What comes from another
+ * receipt comes the way it was there. `rest` is what there is no room for.
+ */
+function withWords(fields: LedgerReceiptFields, notes: readonly LedgerActivityRecord[], holders: Holders): { readonly fields: LedgerReceiptFields; readonly rest: readonly LedgerActivityRecord[] } {
   let result = fields;
+  const rest: LedgerActivityRecord[] = [];
   for (const note of notes) {
-    const explanation = note.activity.explanation as LedgerExplanation;
-    // A later title from the same conversation replaces its earlier one, and never one that someone chose since.
-    const own = (name: "title" | "outcome"): boolean => !disputed.includes(name) && (!result.authored?.includes(name) || (result.evidence ?? []).some((item) => view.explanation(item.ref)?.[name] === result[name]));
-    const { title, outcome, ...words } = explanation;
-    const patch = withExplanation(result, { ...words, ...(title && own("title") ? { title } : {}), ...(outcome && own("outcome") ? { outcome } : {}) });
-    result = { ...result, ...patch, authored: authoredFields(result, patch), evidence: [...(result.evidence ?? []), { kind: "activity", ref: note.id, note: explanationNote }] };
+    if (explanationsIn(result).includes(note.id)) continue;
+    const from = (holders.get(note.id) ?? []).find((receipt) => isInForce(receipt.truth.status));
+    const next: LedgerReceiptFields = {
+      ...result,
+      ...withExplanation(result, from ? wordsFrom(from.fields, note.id) : wordsOfExplanation(note.activity.explanation as LedgerExplanation, note.id)),
+      evidence: [...(result.evidence ?? []), { kind: "activity", ref: note.id, note: explanationMark }],
+    };
+    // One always fits into a receipt of its own, because it was an event itself.
+    const alone = explanationsIn(result).length === 0 && wordLists.every((name) => listIn(result, name).length === 0);
+    if (alone || (JSON.stringify(next).length <= maxWordBytes && wordLists.every((name) => listIn(next, name).length <= maxStatements))) result = next;
+    else rest.push(note);
   }
-  return result;
+  return { fields: result, rest };
 }
 
-/** What a receipt says once an explanation is added to it. */
-function withExplanation(fields: LedgerReceiptFields, input: LedgerExplanation): Partial<LedgerReceiptFields> {
-  const basis = input.basis ?? "authored";
-  const add = (current: readonly LedgerStatement[] | undefined, texts: readonly string[] | undefined): readonly LedgerStatement[] | undefined => {
-    const fresh = [...new Set((texts ?? []).map((text) => text.trim()))].filter((text) => text && !current?.some((item) => item.text === text));
-    return fresh.length > 0 ? [...(current ?? []), ...fresh.map((text) => ({ text, basis }))].slice(0, maxStatements) : current;
+const wordLists = [...statementFields, "followUps", "alternatives", "relations"] as const;
+
+type Sourced = { readonly evidence?: readonly string[] };
+
+function listIn(fields: Partial<LedgerReceiptFields>, name: (typeof wordLists)[number]): readonly Sourced[] {
+  return fields[name] ?? [];
+}
+
+/** The words of an explanation, each with the activity it comes from if there is any. */
+function wordsOfExplanation(explanation: LedgerExplanation, id?: string): Words {
+  const basis = explanation.basis ?? "authored";
+  const from = id === undefined ? {} : { evidence: [id] };
+  const statements = (texts: readonly string[] | undefined): readonly LedgerStatement[] => [...new Set((texts ?? []).map((text) => text.trim()).filter(Boolean))].map((text) => ({ text, basis, ...from }));
+  return {
+    ...Object.fromEntries(statementFields.map((name) => [name, statements(explanation[name])])),
+    followUps: (explanation.followUps ?? []).map((item) => ({ ...item, ...from })),
+    alternatives: (explanation.alternatives ?? []).map((item) => ({ ...item, ...from })),
+    // Only consolidation says that one receipt is part of another.
+    relations: (explanation.relations ?? []).filter((relation) => relation.type !== "absorbs").map((item) => ({ ...item, ...from })),
   };
-  const followUps = new Map([...(fields.followUps ?? []), ...(input.followUps ?? [])].map((item) => [item.text, item]));
-  const relations = new Map([...(fields.relations ?? []), ...(input.relations ?? [])].map((item) => [canonicalJson(item), item]));
-  const alternatives = new Map([...(fields.alternatives ?? []), ...(input.alternatives ?? [])].map((item) => [item.option, item]));
-  const patch = {
-    ...(input.title ? { title: input.title } : {}),
-    ...(input.outcome ? { outcome: input.outcome } : {}),
-    ...Object.fromEntries(statementFields.map((name) => [name, add(fields[name], input[name])])),
-    ...(followUps.size > 0 ? { followUps: [...followUps.values()].slice(0, maxStatements) } : {}),
-    ...(relations.size > 0 ? { relations: [...relations.values()].slice(0, maxRelations) } : {}),
-    ...(alternatives.size > 0 ? { alternatives: [...alternatives.values()].slice(0, maxStatements) } : {}),
+}
+
+/** What a receipt still says of the words of one explanation. */
+function wordsFrom(fields: LedgerReceiptFields, id: string): Words {
+  return Object.fromEntries(wordLists.map((name) => [name, listIn(fields, name).flatMap((item) => (item.evidence?.includes(id) ? [{ ...item, evidence: [id] }] : []))]));
+}
+
+/** What changes in a receipt when the words of these explanations go. What others said as well stays. */
+function withoutWords(fields: LedgerReceiptFields, ids: ReadonlySet<string>): Partial<LedgerReceiptFields> {
+  const left = (item: Sourced): readonly Sourced[] => {
+    const evidence = item.evidence?.filter((id) => !ids.has(id));
+    if (!evidence || evidence.length === item.evidence?.length) return [item];
+    return evidence.length > 0 ? [{ ...item, evidence }] : [];
   };
-  return Object.fromEntries(Object.entries(patch).filter(([, value]) => value !== undefined));
+  const named = !fields.authored?.includes("title") && (fields.evidence ?? []).some((item) => item.note === titleMark && ids.has(item.ref));
+  return changesBetween(fields, {
+    ...fields,
+    ...(named ? { title: plainTitle(fields.request, fields.areas) } : {}),
+    ...Object.fromEntries(wordLists.map((name) => [name, listIn(fields, name).flatMap(left)])),
+    evidence: (fields.evidence ?? []).filter((item) => !(isExplanation(item.note) && ids.has(item.ref))),
+  });
+}
+
+/**
+ * Take words out of receipts they do not belong to. Work that was explained
+ * together can be committed apart, and only then is it known which is which.
+ * They are in the right one already, so nothing is lost on the way.
+ */
+async function placeWords(ledger: Ledger, view: SessionView, places: ReadonlyMap<string, string>, holders: Holders): Promise<void> {
+  const misplaced = new Map<string, { readonly target: string; readonly notes: Set<string> }>();
+  for (const [note, target] of places) {
+    for (const receipt of holders.get(note) ?? []) {
+      if (receipt.id === target || !isInForce(receipt.truth.status) || !view.canMove(receipt)) continue;
+      const { notes } = misplaced.get(receipt.id) ?? { notes: new Set<string>() };
+      misplaced.set(receipt.id, { target, notes: notes.add(note) });
+    }
+  }
+  for (const [id, { target, notes }] of misplaced) {
+    const { fields } = (await ledger.record(id)) as LedgerReceipt;
+    // A receipt that was about nothing else is part of the other one now.
+    const rest = explanationsIn(fields).some((note) => !notes.has(note));
+    if (!rest && !fields.commits?.length && !fields.files?.length && !fields.activity?.edits) {
+      await absorb(ledger, target, id);
+      continue;
+    }
+    await ledger.update(
+      id,
+      async (record) => {
+        const patch = withoutWords(record.fields as LedgerReceiptFields, notes);
+        return Object.keys(patch).length > 0 ? patch : undefined;
+      },
+      { origin: consolidator },
+    );
+  }
+}
+
+/** The receipt each explanation belongs in, as far as it is in there. */
+async function placesOf(ledger: Ledger, units: readonly WorkUnit[], written: ReadonlyMap<WorkUnit, string>, holders: Holders, used: ReadonlySet<string>): Promise<ReadonlyMap<string, string>> {
+  const places = new Map<string, string>();
+  for (const unit of units) {
+    const id = written.get(unit);
+    const receipt = id === undefined ? undefined : ((await ledger.record(id)) as LedgerReceipt);
+    const here = new Set(receipt ? explanationsIn(receipt.fields) : []);
+    for (const note of [...unit.notes, ...unit.remarks]) {
+      // Words about work that is gone belong in the receipt it had.
+      const homes = unit.edits.length + unit.commits.length > 0 ? [] : (holders.get(note.id) ?? []).filter((holder) => !used.has(holder.id) && isInForce(holder.truth.status));
+      const [home = here.has(note.id) ? id : undefined] = homes.map((holder) => holder.id).sort(compareText);
+      if (home !== undefined) places.set(note.id, home);
+    }
+  }
+  return places;
+}
+
+type Words = Pick<LedgerReceiptFields, (typeof wordLists)[number]>;
+
+/** What a receipt says once these words are added to it. */
+function withExplanation(fields: LedgerReceiptFields, input: Words): Words {
+  const merge = <T extends Sourced>(current: readonly T[] | undefined, fresh: readonly T[] | undefined, key: (item: T) => string): readonly T[] | undefined => {
+    if (!fresh?.length) return current;
+    const items = new Map((current ?? []).map((item) => [key(item), item]));
+    for (const item of fresh) {
+      const known = items.get(key(item));
+      // Saying something again does not undo what became of it since. What a person said has no source.
+      if (!known) items.set(key(item), item);
+      else if (known.evidence?.length && item.evidence) items.set(key(item), { ...known, evidence: [...new Set([...known.evidence, ...item.evidence])].slice(0, maxStatements) });
+    }
+    return [...items.values()];
+  };
+  return {
+    ...Object.fromEntries(statementFields.map((name) => [name, merge(fields[name], input[name], (item) => item.text)])),
+    followUps: merge(fields.followUps, input.followUps, (item) => item.text),
+    alternatives: merge(fields.alternatives, input.alternatives, (item) => item.option),
+    relations: merge(fields.relations, input.relations, withoutSource),
+  };
+}
+
+function withoutSource(item: Sourced): string {
+  const { evidence: _evidence, ...words } = item;
+  return canonicalJson(words);
 }
 
 /**
@@ -546,7 +766,18 @@ function withExplanation(fields: LedgerReceiptFields, input: LedgerExplanation):
 export async function annotateReceipt(ledger: Ledger, ref: string, explanation: LedgerExplanation, options: { readonly origin: LedgerOrigin; readonly at?: string }): Promise<LedgerReceipt> {
   const receipt = await ledger.record(ref);
   if (receipt?.kind !== "receipt") throw new LedgerError("record-not-found", `No receipt ${ref}`, { record: ref });
-  return (await ledger.update(receipt.id, async (record) => withExplanation(record.fields as LedgerReceiptFields, explanation), options)) as LedgerReceipt;
+  const { title, outcome } = explanation;
+  const done = new Set((explanation.followUps ?? []).filter((item) => item.done).map((item) => item.text));
+  return (await ledger.update(
+    receipt.id,
+    async (record) => {
+      const words = withExplanation(record.fields as LedgerReceiptFields, wordsOfExplanation(explanation));
+      const followUps = words.followUps?.map((item) => (done.has(item.text) ? { ...item, done: true } : item));
+      const patch = { ...words, followUps, ...(title ? { title } : {}), ...(outcome ? { outcome } : {}) };
+      return Object.fromEntries(Object.entries(patch).filter(([, value]) => value !== undefined));
+    },
+    options,
+  )) as LedgerReceipt;
 }
 
 async function sessionReceipts(ledger: Ledger, session: string): Promise<readonly LedgerReceipt[]> {
@@ -574,12 +805,14 @@ class SessionView {
   readonly timeline: Timeline;
   /** Hashes of the commits this conversation worked on. */
   readonly commits: ReadonlySet<string>;
+  /** Activity that receipts rest on and that somebody erased. Nobody knows more about it. */
+  readonly erased = new Set<string>();
   private readonly landedBranches: readonly string[];
   /** For each position, how many commands came before it, and the last request that did. */
   private readonly commands: readonly number[];
   private readonly requests: readonly (LedgerActivityRecord | undefined)[];
   private readonly requestOf = new Map<string, LedgerActivityRecord>();
-  private readonly pullRequests: readonly PullRequestStory[];
+  private readonly pullRequests: readonly PullRequestStep[];
 
   private constructor(
     items: readonly LedgerActivityRecord[],
@@ -607,7 +840,7 @@ class SessionView {
     }
     this.commands = [...commands, count];
     this.requests = [...requests, request];
-    this.pullRequests = pullRequestStories(items);
+    this.pullRequests = pullRequestSteps(items);
   }
 
   static async open(ledger: Ledger, options: ConsolidateOptions): Promise<SessionView> {
@@ -630,22 +863,42 @@ class SessionView {
     return new SessionView(all, new Set(outside.map((item) => item.id)), since, options);
   }
 
+  async learnErased(ledger: Ledger, receipts: readonly LedgerReceipt[]): Promise<void> {
+    const missing = new Set(receipts.flatMap(({ fields }) => (fields.evidence ?? []).flatMap((item) => (isWork(item) && !this.sees(item.ref) ? [item.ref] : []))));
+    if (missing.size === 0) return;
+    for (const [id, state] of await ledger.store.known([...missing])) if (state === "erased") this.erased.add(id);
+  }
+
+  /** Whether nothing this conversation did has expired here. */
+  get complete(): boolean {
+    return this.since === "";
+  }
+
   sees(id: string): boolean {
     return this.timeline.position.has(id);
   }
 
-  explanation(id: string): LedgerExplanation | undefined {
-    return this.timeline.items[this.timeline.position.get(id) ?? -1]?.activity.explanation;
+  /** Whether this computer knows all the work of a receipt, and so also what does not belong in it. */
+  canMove(receipt: LedgerReceipt): boolean {
+    return receipt.fields.origin.session === this.session && !isDetached(receipt) && this.holds(receipt.fields);
+  }
+
+  /** The latest explanation in a receipt that gives it a name, or that says how it ended and was not followed by more work. */
+  lastSaid(fields: LedgerReceiptFields, { notes, edits, commits }: WorkUnit, name: "title" | "outcome"): LedgerActivityRecord | undefined {
+    const applied = new Set(explanationsIn(fields));
+    const said = notes.filter((note) => applied.has(note.id) && note.activity.explanation?.[name] !== undefined).at(-1);
+    const { timeline } = this;
+    return said && name === "outcome" && [...edits, ...commits].some((item) => timeline.at(item) > timeline.at(said)) ? undefined : said;
   }
 
   /** Whether all the activity behind a receipt is here. */
   holds({ startedAt = "", evidence = [] }: LedgerReceiptFields, unit?: WorkUnit): boolean {
-    return startedAt >= this.since && !(this.since !== "" && unit?.unsure) && evidence.every((item) => !isWork(item) || this.sees(item.ref));
+    return startedAt >= this.since && !(this.since !== "" && unit?.unsure) && evidence.every((item) => !isWork(item) || this.sees(item.ref) || this.erased.has(item.ref));
   }
 
   /** The edits a receipt points to, as far as they are here. */
   editsBehind({ evidence = [] }: LedgerReceiptFields): readonly string[] {
-    return evidence.flatMap(({ kind, ref }) => (kind === "activity" && this.timeline.items[this.timeline.position.get(ref) ?? -1]?.activity.type === "edit" ? [ref] : []));
+    return evidence.flatMap(({ kind, ref, note }) => (kind === "activity" && note !== otherMark && this.timeline.items[this.timeline.position.get(ref) ?? -1]?.activity.type === "edit" ? [ref] : []));
   }
 
   /** The last edit to any of these files, up to the last commit of a change if it has one. */
@@ -676,10 +929,13 @@ class SessionView {
     const branches = new Set(seen.flatMap((origin) => origin.branch ?? []));
     // A commit that several conversations saw is shown as the first one recorded it, which can be another one.
     const origin = unit.edits.at(-1)?.activity.origin ?? seen.find(({ session }) => session === this.session) ?? first.activity.origin;
-    const story = commit ? this.pullRequestOf(commit, branches) : undefined;
+    const onLandedBranch = [...branches].some((branch) => this.landedBranches.includes(branch));
+    const pulls = commit ? this.pullRequestsOf(commit, branches) : [];
     const files = new Set(unit.files);
     const symbols = new Set(unit.edits.flatMap((edit) => (edit.activity.files ?? []).filter((file) => files.has(file.path)).flatMap((file) => file.symbols ?? [])));
-    const evidence = [request, first, ...unit.edits.slice(-shownEdits), edited].filter((item) => item !== undefined && item.activity.commit === undefined && !item.activity.explanation);
+    const evidence = [request, first, ...unit.edits.slice(-shownEdits), edited].flatMap((item): readonly LedgerEvidenceRef[] =>
+      item === undefined || item.activity.commit || item.activity.explanation ? [] : [{ kind: "activity", ref: item.id, ...(item === edited && !unit.edits.includes(item) ? { note: otherMark } : {}) }],
+    );
     const times = [first.at, last.at, commit?.at, ...checks.map((item) => item.at)].filter((value) => value !== undefined);
     const subject = commit?.activity.commit;
     return {
@@ -690,9 +946,10 @@ class SessionView {
       moreFiles: unit.moreFiles,
       symbols: [...symbols],
       commits: unit.commits.flatMap((item) => item.activity.commit?.sha ?? []),
-      pullRequests: story ? [story.url] : [],
+      pullRequests: [...new Set(pulls.map((step) => step.url))],
       relations,
-      landed: [...branches].some((branch) => this.landedBranches.includes(branch)) || story?.mergedAt !== undefined,
+      onLandedBranch,
+      landed: onLandedBranch || pulls.some((step) => step.merged && step.base !== undefined && this.landedBranches.includes(step.base)),
       verification: checks.map((item) => this.result(item, unit, first)),
       startedAt: request && request.at < first.at ? request.at : first.at,
       ...(edited ? { editedAt: edited.at } : {}),
@@ -703,7 +960,7 @@ class SessionView {
         files: unit.files.length + unit.moreFiles,
         ...lineCounts(unit, files),
       },
-      evidence: [...new Set(evidence.flatMap((item) => item?.id ?? []))],
+      evidence: [...new Map(evidence.map((item) => [item.ref, item])).values()],
     };
   }
 
@@ -719,16 +976,14 @@ class SessionView {
     const first = notes[0] as LedgerActivityRecord;
     const request = this.requestFor(first);
     const at = first.at;
-    const fields: LedgerReceiptFields = {
+    return {
       title: clip(request?.activity.summary ?? first.activity.summary, 100),
       outcome: "completed",
       origin: first.activity.origin,
       ...(request ? { request: request.activity.summary, evidence: [{ kind: "activity", ref: request.id }] } : {}),
       startedAt: request && request.at < at ? request.at : at,
       completedAt: (notes.at(-1) as LedgerActivityRecord).at,
-      authored: [],
     };
-    return explained(fields, notes, this);
   }
 
   /** Where the checks of a change end. Once it is committed, what runs after the next edit tests other work as well. */
@@ -770,13 +1025,22 @@ class SessionView {
   }
 
   /**
-   * The pull request a commit went into: one from its branch that was open then,
-   * or the next one opened. One without a branch could be anybody's.
+   * The pull requests a commit went into: those from its branch that were merged
+   * with it, or else the one that was open then, or the next one opened. One
+   * without a branch could be anybody's.
    */
-  private pullRequestOf(commit: LedgerActivityRecord, branches: ReadonlySet<string>): PullRequestStory | undefined {
+  private pullRequestsOf(commit: LedgerActivityRecord, branches: ReadonlySet<string>): readonly PullRequestStep[] {
     const position = this.timeline.at(commit);
     const matches = this.pullRequests.filter(({ branch }) => branch !== undefined && branches.has(branch) && !this.landedBranches.includes(branch));
-    return matches.filter((story) => story.openedAt < position && (story.closedAt ?? Infinity) > position).at(-1) ?? matches.find((story) => story.openedAt > position);
+    const contains = ({ branch, head, closedAt = Infinity }: PullRequestStep): boolean => {
+      const last = head ?? this.timeline.items.filter(({ activity }, index) => index < closedAt && activity.type === "commit" && activity.origin.branch === branch).at(-1)?.activity.commit?.sha;
+      return (last === undefined ? undefined : this.timeline.leadsTo(commit.activity.commit?.sha ?? "", last)) ?? position < closedAt;
+    };
+    const open = matches.filter((step) => !step.merged);
+    const merged = matches.filter((step) => step.merged && contains(step));
+    if (merged.length > 0) return merged;
+    const current = open.filter((step) => step.openedAt < position && (step.closedAt ?? Infinity) > position).at(-1) ?? open.find((step) => step.openedAt > position);
+    return current ? [current] : [];
   }
 }
 
@@ -798,29 +1062,35 @@ async function pages(read: (cursor: { readonly cursor?: string }) => Promise<{ r
   return items;
 }
 
-interface PullRequestStory {
+/** A pull request from when it was opened until it was merged or closed. Opening it again begins another one. */
+interface PullRequestStep {
   readonly url: string;
   readonly branch?: string;
+  readonly base?: string;
+  readonly head?: string;
   /** Positions in the conversation. */
   readonly openedAt: number;
   readonly closedAt?: number;
-  readonly mergedAt?: number;
+  readonly merged: boolean;
 }
 
-function pullRequestStories(items: readonly LedgerActivityRecord[]): readonly PullRequestStory[] {
-  const stories = new Map<string, PullRequestStory>();
+function pullRequestSteps(items: readonly LedgerActivityRecord[]): readonly PullRequestStep[] {
+  const steps: PullRequestStep[] = [];
   for (const [index, { activity }] of items.entries()) {
     if (!activity.pullRequest) continue;
-    const { url, state, branch } = activity.pullRequest;
-    const { closedAt, ...known } = stories.get(url) ?? { url, openedAt: index };
-    stories.set(url, {
-      ...known,
-      ...(branch ? { branch } : {}),
-      ...(state === "open" ? {} : { closedAt: closedAt ?? index }),
-      ...(state === "merged" ? { mergedAt: index } : {}),
-    });
+    const { url, state, branch, base, head } = activity.pullRequest;
+    const last = steps.map((step) => step.url).lastIndexOf(url);
+    const known = steps[last];
+    const facts = { ...(branch ? { branch } : {}), ...(base ? { base } : {}), ...(head ? { head } : {}) };
+    // Anything else about one that is closed is news of how that ended, or the same news again.
+    if (known && (known.closedAt === undefined || state !== "open")) {
+      steps[last] = { ...known, ...facts, ...(state === "open" ? {} : { closedAt: known.closedAt ?? index, merged: known.merged || state === "merged" }) };
+    } else {
+      const { branch: from, base: into } = known ?? {};
+      steps.push({ url, ...(from ? { branch: from } : {}), ...(into ? { base: into } : {}), ...facts, openedAt: index, ...(state === "open" ? {} : { closedAt: index }), merged: state === "merged" });
+    }
   }
-  return [...stories.values()];
+  return steps;
 }
 
 function isCheck({ activity }: LedgerActivityRecord): boolean {

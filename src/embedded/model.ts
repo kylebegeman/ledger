@@ -100,6 +100,8 @@ export interface LedgerActivity {
     readonly reverts?: readonly string[];
     /** When the change was first written. Git keeps it when a commit is amended or rebased. */
     readonly authoredAt?: string;
+    /** Somebody else wrote it, and it was only pulled or rebased here. It is nobody's work in this history. */
+    readonly foreign?: boolean;
   };
   readonly pullRequest?: {
     readonly url: string;
@@ -108,9 +110,17 @@ export interface LedgerActivity {
     readonly title?: string;
     /** The branch it would merge. Only commits made on it are taken for its own. */
     readonly branch?: string;
+    /** The branch it would be merged into. Its commits land only when that is a landed branch. */
+    readonly base?: string;
+    /** The last commit that was pushed to it. Commits that are not part of it were not merged. */
+    readonly head?: string;
+    /** The commit that merging it made, such as a squashed one. It is no change of its own. */
+    readonly mergeCommit?: string;
   };
   /** What somebody explained about the work at this moment. It ends up in that work's receipt. */
   readonly explanation?: LedgerExplanation;
+  /** Of a discard: only what was done up to then is gone. */
+  readonly until?: string;
   readonly release?: { readonly version: string; readonly commit?: string; readonly url?: string };
   /** A period this Ledger knows it did not record. */
   readonly gap?: {
@@ -141,12 +151,15 @@ export interface LedgerExplanation {
 export interface LedgerStatement {
   readonly text: string;
   readonly basis: LedgerBasis;
+  /** Activity it rests on, such as the explanation it comes from. */
   readonly evidence?: readonly string[];
 }
 
 export interface LedgerAlternative {
   readonly option: string;
   readonly reason: string;
+  /** The explanation it comes from. */
+  readonly evidence?: readonly string[];
 }
 
 export interface LedgerVerificationResult {
@@ -170,6 +183,8 @@ export interface LedgerEvidenceRef {
 export interface LedgerFollowUp {
   readonly text: string;
   readonly done?: boolean;
+  /** The explanation it comes from. */
+  readonly evidence?: readonly string[];
 }
 
 export const ledgerRelationTypes = [
@@ -194,6 +209,8 @@ export interface LedgerRelation {
   /** Global id of the record this one refers to. */
   readonly target: string;
   readonly note?: string;
+  /** The explanation it comes from. */
+  readonly evidence?: readonly string[];
 }
 
 export const ledgerReceiptOutcomes = ["attempted", "completed", "landed", "abandoned"] as const;

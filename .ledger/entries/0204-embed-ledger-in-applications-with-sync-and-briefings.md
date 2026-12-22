@@ -151,9 +151,14 @@ embed Ledger with no new dependency.
 - Each change has one receipt that holds: every commit with all its versions, and
   one for whatever a conversation has not committed. A receipt that is taken into
   another one gives it everything a person or agent wrote.
-- Work lands when a version of it is seen on a landed branch or a pull request
-  from its own branch is merged. Nothing is attributed by guessing.
-- An explanation goes into one receipt, once.
+- Work lands when a version of it is seen on a landed branch, or a pull request
+  from its own branch into a landed one is merged with it. Nothing is attributed
+  by guessing, and what somebody else wrote is no work of this history.
+- An explanation goes into one receipt, once: the one with most of the files it is
+  about. Every word in a receipt names the explanation it came from, so it can
+  move or be erased, and one that a person removed does not come back.
+- What an explanation calls a receipt, or says of its outcome, is worked out again
+  like everything observed. Only what is written into a receipt is `authored`.
 - A revision is kept for good, so consolidation writes one only when the receipt
   would say something else, within a budget per receipt.
 - One receipt that cannot be written does not keep the others from it, and an
@@ -169,7 +174,7 @@ embed Ledger with no new dependency.
 
 ## Notes
 
-Four independent reviews shaped this before anyone used it. The first two found
+Six independent reviews shaped this before anyone used it. The first two found
 21 and 12 defects and the third 12 more, among them two ways to lose events
 without any hostile client. Most had one cause: each replica had a numbered log,
 so clones and restored backups put different events in the same places, and
@@ -183,8 +188,16 @@ then had to be merged, split, and replaced. That lost words, called work landed
 that was not, brought back what was reverted or erased, and let computers take
 turns forever. Changes are now told apart by replaying the activity in
 `timeline.ts`, with one receipt for everything uncommitted, and observed facts
-and written statements live in separate fields. Each defect has a test in
-`test/embedded/`.
+and written statements live in separate fields.
+
+The sixth confirmed that and found eight more ways to go wrong, all where words
+and Git meet: an explanation stayed with the first commit when work was committed
+in parts, a title or outcome from one was never revised, a merge counted for
+commits it did not have, a colleague's rebased commit became the conversation's
+work, erasing missed words that other receipts had taken over, and taking a
+commit out of a receipt made consolidation write forever. Words now carry their
+source, and names and outcomes are derived from it. Each defect of every review
+has a test in `test/embedded/`.
 
 The randomized convergence test had passed at first without ever creating a
 record, later without ever expiring one, and once more after the redesign
@@ -194,7 +207,10 @@ replays old bundles, and lets other computers write in between. A second one
 does the same for receipts: three computers, people writing at any of them,
 amended commits, renames, and commits by others, with checks that no word is
 lost and every commit has a receipt that holds. It found what no written test
-had, before and after the rewrite. A third compares records that judge each
+had, before and after the rewrite. Another one tells stories whose right ending is
+known: which receipt each word belongs in, which commits landed, and what was
+erased. It found a dozen more defects while the sixth review was being fixed. The
+last one compares records that judge each
 other with an index built from nothing.
 
 On an M-series Mac with 60,000 edits and 3,000 receipts in a 143 MB SQLite

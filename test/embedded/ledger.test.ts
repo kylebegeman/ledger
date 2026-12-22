@@ -108,8 +108,8 @@ describe.each(storeKinds)("embedded Ledger on the %s store", (kind) => {
     expect((await ledger.records()).items.map((record) => record.id)).toEqual([theirs.id]);
     expect((await ledger.activity()).items.map((item) => item.activity.origin.thread)).toEqual(["thread-2"]);
     expect((await ledger.store.blobs()).length).toBe(1);
-    // Its edit and both revisions of the receipt. The number alone says nothing.
-    expect((await ledger.status()).stats).toMatchObject({ erased: 3 });
+    // Its edit, and both revisions of the receipt with its number.
+    expect((await ledger.status()).stats).toMatchObject({ erased: 4 });
 
     expect(await ledger.append([{ activity: edit(["src/c.ts"]) }])).toEqual([undefined]);
     await expect(ledger.addReceipt(receipt("Again"))).rejects.toMatchObject({ code: "history-erased" });

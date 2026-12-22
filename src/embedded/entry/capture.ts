@@ -3,7 +3,7 @@
  * into receipts, without calling a model.
  */
 export { annotateReceipt, consolidateSession, type ConsolidateOptions } from "../consolidate.js";
-export { checkpointCapture, readCommits, resumeCapture, settleCheckout } from "../gitHistory.js";
+export { checkpointCapture, pushedHead, readCommits, resumeCapture, settleCheckout } from "../gitHistory.js";
 export type { CaptureTarget, ReadCommitsOptions, ResumeResult, SettleResult } from "../gitHistory.js";
 export { classifyCommand, classifyPath, filterFiles } from "../policy.js";
 export type { LedgerCapturePolicy, LedgerCommandClass, LedgerPathClass } from "../policy.js";

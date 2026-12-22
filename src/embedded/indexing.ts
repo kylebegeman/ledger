@@ -22,6 +22,7 @@ import {
   type LedgerTruth,
   type TruthGraph,
 } from "./project.js";
+import { isExplanation } from "./receipt.js";
 import { isUnderstood } from "./schema.js";
 import {
   childName,
@@ -297,6 +298,7 @@ export function activityIndexRow(event: LedgerEvent, observations: readonly Ledg
         ...(activity.command ? [`outcome:${activity.command.outcome}`] : []),
         ...(activity.commit ? [`commit:${activity.commit.sha}`] : []),
         ...(activity.release ? [`release:${activity.release.version}`] : []),
+        ...(activity.pullRequest ? [`pull-request:${activity.pullRequest.url}`] : []),
         ...paths.flatMap(pathTerms),
         ...observations.flatMap(({ body }) => (body.kind === "activity" ? originTerms(body.activity.origin) : [])),
       ]),
@@ -355,6 +357,8 @@ export class ErasureFilter {
     }
     if (this.records.has(eventSubject(body))) return true;
     if (body.kind === "receipt" || body.kind === "knowledge") {
+      // What was taken over from an erased receipt or explanation is in here word for word.
+      if (body.fields.evidence?.some(({ kind, ref, note }) => (kind === "record" && this.records.has(ref)) || (kind === "activity" && isExplanation(note) && this.events.has(ref)))) return true;
       return this.erasedOrigin(body.fields.origin) || (body.by !== undefined && this.erasedOrigin(body.by));
     }
     return body.kind === "assessment" && this.erasedOrigin(body.assessment.origin);
