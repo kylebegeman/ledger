@@ -136,7 +136,15 @@ function workUnits(activity: readonly LedgerActivityRecord[], maxOpen: number): 
       open = new Map([...open].filter(([file]) => !claimed.includes(file)));
     }
   }
-  return [...units, ...openUnits(open, maxOpen)];
+  // A lockfile or a credentials file on its own says nothing worth a receipt.
+  const described = [...open].some(([path, edits]) => !isOmitted(path, edits));
+  return described ? [...units, ...openUnits(open, maxOpen)] : units;
+}
+
+/** Whether only the name of this file was recorded, because of what it holds. */
+function isOmitted(path: string, edits: readonly LedgerActivityRecord[]): boolean {
+  const file = edits.at(-1)?.activity.files?.find((item) => item.path === path);
+  return file?.omitted !== undefined && file.omitted !== "too-large";
 }
 
 function openUnits(open: ReadonlyMap<string, readonly LedgerActivityRecord[]>, maxOpen: number): readonly WorkUnit[] {
