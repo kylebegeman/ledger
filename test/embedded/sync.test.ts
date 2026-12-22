@@ -77,6 +77,10 @@ describe("sync", () => {
     await expect(applyPage(host, { ...page, ledger: "led_11111111111111111111111111" })).rejects.toMatchObject({ code: "sync-incompatible" });
     await expect(applyPage(host, { ...page, protocol: 9 as 1 })).rejects.toMatchObject({ code: "sync-incompatible" });
     expect(await eventsOf(host)).toEqual([other]);
+    // Every request says which protocol it speaks, so a later one can tell clients apart.
+    const server = createSyncHost(host);
+    const request = { protocol: 2 as 1, ledger: host.id, horizon: "" };
+    for (const answer of [server.pull(request), server.push({ ...page, ...request }, {}), server.compare({ ...request, sums: {} })]) await expect(answer).rejects.toMatchObject({ code: "sync-incompatible" });
   });
 
   it("keeps a wrong clock from pulling everyone into the future", async () => {

@@ -8,6 +8,7 @@ import {
   differingParts,
   digestOf,
   laterHorizon,
+  ledgerSyncProtocol,
   partSums,
   readEntries,
   readPage,
@@ -43,6 +44,7 @@ export interface LedgerHostState {
 }
 
 interface Request {
+  readonly protocol: typeof ledgerSyncProtocol;
   readonly ledger: string;
   /** Activity recorded before this clock has expired on the client. */
   readonly horizon: string;
@@ -65,6 +67,7 @@ export interface LedgerPullAnswer extends LedgerSyncSlice, LedgerHostState {
 }
 
 export interface LedgerPushRequest extends LedgerSyncPage {
+  /** Activity recorded before this clock has expired on the client. */
   readonly horizon: string;
 }
 
@@ -184,8 +187,7 @@ class SyncSession {
       const { replica, cursor } = this.peer;
       const page = checkSlice(
         await this.transport.pull({
-          ledger: this.ledger.id,
-          horizon: this.horizon,
+          ...this.request(),
           ...(replica ? { replica, after: cursor } : {}),
           ...(maxEvents === undefined ? {} : { maxEvents }),
           ...(maxBytes === undefined ? {} : { maxBytes }),
@@ -263,12 +265,16 @@ class SyncSession {
     let moved = 0;
     for (let start = 0; start < ids.length; ) {
       this.options.signal?.throwIfAborted();
-      const page = checkSlice(await this.transport.pull({ ledger: this.ledger.id, horizon: this.horizon, ids: ids.slice(start, start + maxNamedIds), ...this.limits() }));
+      const page = checkSlice(await this.transport.pull({ ...this.request(), ids: ids.slice(start, start + maxNamedIds), ...this.limits() }));
       if (page.next <= 0) throw malformed();
       start += page.next;
       moved += await this.receive(page);
     }
     return moved;
+  }
+
+  private request(): Request {
+    return { protocol: ledgerSyncProtocol, ledger: this.ledger.id, horizon: this.horizon };
   }
 
   private limits(): Pick<SyncOptions, "maxEvents" | "maxBytes"> {
@@ -303,7 +309,7 @@ class SyncSession {
     const theirs = new Map<string, ReadonlySet<string>>();
     for (let after: string | undefined; ; ) {
       this.options.signal?.throwIfAborted();
-      const answer = await this.transport.compare({ ledger: ledger.id, horizon: this.horizon, sums, ...(after === undefined ? {} : { after }) });
+      const answer = await this.transport.compare({ ...this.request(), sums, ...(after === undefined ? {} : { after }) });
       checkState(answer);
       for (const [part, ids] of Object.entries(answer.parts ?? {})) theirs.set(part, new Set(ids));
       this.host = answer;
@@ -369,7 +375,10 @@ export interface LedgerSyncHost {
 export function createSyncHost(ledger: Ledger): LedgerSyncHost {
   const { store } = ledger;
   const check = (request: Request | undefined): void => {
-    if (request?.ledger !== ledger.id) throw new LedgerError("sync-incompatible", `This host holds ${ledger.id}, not ${String(request?.ledger)}`);
+    if (request?.protocol !== ledgerSyncProtocol) {
+      throw new LedgerError("sync-incompatible", `Unsupported Ledger sync protocol ${String(request?.protocol)}`, { supported: ledgerSyncProtocol });
+    }
+    if (request.ledger !== ledger.id) throw new LedgerError("sync-incompatible", `This host holds ${ledger.id}, not ${String(request.ledger)}`);
     if (typeof request.horizon !== "string" || request.horizon.length > 60) throw new LedgerError("invalid-argument", "Invalid horizon");
   };
   const state = async (horizon: string): Promise<LedgerHostState> => {
