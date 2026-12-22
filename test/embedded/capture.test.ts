@@ -161,6 +161,18 @@ describe("consolidation", () => {
     expect((await ledger.records()).items).toHaveLength(2);
   });
 
+  it("writes no receipt for leftovers it may not describe", async () => {
+    const time = new TestTime();
+    const ledger = await openTestLedger({ now: time.now });
+    const work = session(ledger, time, "run-1");
+    await work.edit("src/a.ts", ".env", "pnpm-lock.yaml");
+    await work.commit("4".repeat(40), "Change a", ["src/a.ts"]);
+    expect((await consolidateSession(ledger, { session: "session-1" })).map((item) => item.fields.title)).toEqual(["Change a"]);
+    await work.edit("src/b.ts");
+    const [, open] = await consolidateSession(ledger, { session: "session-1" });
+    expect(open?.fields.files).toContain("src/b.ts");
+  });
+
   it("does not count a check that ran before the last edit", async () => {
     const time = new TestTime();
     const ledger = await openTestLedger({ now: time.now });
