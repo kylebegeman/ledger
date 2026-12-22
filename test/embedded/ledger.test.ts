@@ -3,6 +3,7 @@ import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { eventBlobs, mergeRanges, rangeLink, sliceRange } from "../../src/embedded/store.js";
 import { shortHashLength, type LedgerWithheldRange } from "../../src/embedded/model.js";
+import { linkAfter } from "../../src/embedded/identity.js";
 import { eachEvent } from "../../src/embedded/indexing.js";
 import { maintainLedger } from "../../src/embedded/retention.js";
 import {
@@ -247,15 +248,16 @@ describe("the file store", () => {
 
 describe("withheld ranges", () => {
   const replica = "rep_00000000000000000000000000";
-  const id = (seq: number): string => `evt_${String(seq).padStart(26, "0")}`;
-  const whole: LedgerWithheldRange = {
-    replica, first: 1, last: 2_500, reason: "erased", from: "",
-    hashes: Array.from({ length: 2_500 }, (_, index) => String(index + 1).padStart(shortHashLength, "0")).join(""),
-    ids: Array.from({ length: 2_500 }, (_, index) => id(index + 1)),
-  };
+  const hash = (seq: number): string => String(seq).padStart(shortHashLength, "0");
+  /** Link of each place, worked out once. */
+  const links = [""];
+  for (let seq = 1; seq <= 2_500; seq += 1) links.push(linkAfter(links[seq - 1], hash(seq)));
   const range = (first: number, last: number, reason: "erased" | "expired"): LedgerWithheldRange => {
-    const { ids, ...rest } = sliceRange(whole, first, last);
-    return { ...rest, reason, ...(reason === "erased" ? { ids } : {}) };
+    const places = Array.from({ length: last - first + 1 }, (_, index) => first + index);
+    return {
+      replica, first, last, reason, from: links[first - 1]!, hashes: places.map(hash).join(""),
+      ...(reason === "erased" ? { ids: places.map((seq) => `evt_${String(seq).padStart(26, "0")}`) } : {}),
+    };
   };
 
   it("never overlap, and an erasure wins", () => {
@@ -269,6 +271,7 @@ describe("withheld ranges", () => {
   it("split into bounded rows that keep every event's hash", () => {
     const rows = mergeRanges(Array.from({ length: 2_500 }, (_, index) => range(index + 1, index + 1, "erased")));
     expect(rows).toEqual([range(1, 1_000, "erased"), range(1_001, 2_000, "erased"), range(2_001, 2_500, "erased")]);
-    expect(rangeLink(rows[2]!, 2_500)).toBe(rangeLink(whole, 2_500));
+    expect(rangeLink(rows[2]!, 2_500)).toBe(links[2_500]);
+    expect(sliceRange(rows[1]!, 1_500, 1_600)).toEqual(range(1_500, 1_600, "erased"));
   });
 });
