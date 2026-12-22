@@ -6,7 +6,8 @@ import { describe, expect, it } from "vitest";
 import { ledgerOperationTable } from "../../src/operations/registry.js";
 import { apiOperations } from "../../src/engine.js";
 import { initWorkspace } from "../../src/workspace.js";
-import { hasSqlite, temporaryDirectory } from "./support.js";
+import { exportBundle } from "../../src/embedded/synchronize.js";
+import { eventsOf, hasSqlite, openTestLedger, receipt, temporaryDirectory } from "./support.js";
 
 const run = promisify(execFile);
 
@@ -47,6 +48,20 @@ describe("ledger memory", () => {
     expect(await invoke("memory.sync", root, { store: restored, with: store })).toMatchObject({ pulled: 0, pushed: 0 });
     await invoke("memory.export", root, { store, markdown: path.join(root, "markdown") });
     expect(await readdir(path.join(root, "markdown/.ledger/decisions"))).toEqual(["D001-use-events.md"]);
+  });
+
+  it("imports what it can read of a bundle and exits 1 for the rest", async () => {
+    const root = await temporaryDirectory();
+    const ledger = await openTestLedger();
+    await ledger.addReceipt(receipt("Readable"));
+    const [event] = await eventsOf(ledger);
+    await ledger.transact(() => ledger.commit({ events: [{ ...event!, id: `evt_${"0".repeat(26)}` }] }));
+    const bundle = path.join(root, "history.ledger");
+    await writeFile(bundle, await exportBundle(ledger));
+    const operation = ledgerOperationTable["memory.import"];
+    const outcome = await operation.run({ cwd: root, version: "0.0.0" } as never, { store: path.join(root, "restored.jsonl"), bundle });
+    expect(outcome).toMatchObject({ exitCode: 1, data: { bundle: { events: 2, rejected: [{ event: `evt_${"0".repeat(26)}` }] } } });
+    expect(operation.format(outcome.data, {} as never)).toMatch(/^Imported 2 events from led_0+\.\nCould not read evt_0+: /);
   });
 
   it("takes file paths, so the HTTP API never offers it", () => {

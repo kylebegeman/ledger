@@ -71,24 +71,44 @@ Receipts and knowledge never expire. Neither do releases and gaps.
 `consolidateSession` turns activity into receipts without a model. A commit
 closes a unit of work. Edits that are not committed yet are grouped by the part
 of the project they touch, and small groups from the same run join the work
-they accompany. Running it again updates the same receipts. It replaces only
-what it observed: a title, reason, or decision that a person or agent wrote
-stays as written.
+they accompany. Running it again updates the same receipts.
+
+What consolidation observed is in fields of its own: the files, commits, checks,
+and counts, with the activity they rest on in `evidence`. `observedStatements`
+puts them into words. The statements in a receipt are only ever what somebody
+wrote, and `annotateReceipt` adds them, during the work or after it.
+
+A title, outcome, request, or list of files or areas that somebody writes is
+theirs from then on. The receipt names those fields in `authored`, and
+consolidation leaves them alone. There is one exception: when work that somebody
+called unfinished or finished reaches the main branch afterwards, the receipt
+says that it landed. Pass `authored: []` to `revise` to hand the fields back.
 
 A check counts for a receipt only when all of it ran after the last edit to that
 work, so give commands their `durationMs`. A test that began before the final
-change proves nothing about it.
+change proves nothing about it. Once the work is committed, checks count until
+the next edit to anything, since later ones test other work as well.
 
-`annotateReceipt` adds the explanation, during the work or after it.
+Receipts are kept for good, and each revision holds the whole receipt. So
+consolidation writes one only when the receipt would say something else, and
+less and less often while the same work goes on. Counts and the time of a
+repeated check can be up to a day old for work that is not committed yet. A
+check that no longer counts is always taken back at once.
 
-Several computers can sum up one conversation, or see the same commit. Each
-replaces only what rests on activity it can see and adds to the rest, so they
-settle on the same receipts. When a pulled commit got a receipt before the one
-from the conversation that made it arrived, the conversation's own replaces it.
+When work with a receipt becomes part of other work, because one commit took
+both, the other receipt replaces it. If somebody explained something in the old
+one, it is only marked as partially replaced, and what they wrote still holds. A
+receipt that was erased does not come back.
+
+Several computers can sum up one conversation, or see the same commit. Whoever
+still has all the activity behind a receipt says what is in it, and the others
+only add news, so they settle on the same receipts. When a pulled commit got a
+receipt before the one from the conversation that made it arrived, the
+conversation's own replaces it.
 
 ## Observed, authored, or inferred
 
-Every statement carries a `basis`:
+Every statement, and every activity, carries a `basis`:
 
 - `observed`: a tool recorded it happening
 - `authored`: a person, or an agent describing its own work, wrote it
@@ -99,7 +119,8 @@ A record's `truth` says whether it still holds: `confirmed`, `unverified`,
 `invalidated`. The rules are the same on every replica:
 
 - A person's knowledge starts confirmed, and an agent's starts unverified.
-- A receipt is confirmed once its checks were observed passing.
+- A receipt is confirmed once its checks were observed passing, and no longer
+  once its files are edited again.
 - An agent can confirm a record only with evidence of a recorded passing check
   or commit. Otherwise `assess` fails with `confirmation-needs-evidence`.
 - The latest judgment wins, whether it is an assessment or another record that
@@ -107,7 +128,9 @@ A record's `truth` says whether it still holds: `confirmed`, `unverified`,
   the ones its writer had seen and replaces them whatever their dates say, so a
   computer whose clock was wrong cannot have the last word forever.
 - A record that was itself reverted or invalidated no longer affects others.
-  Reverting a replacement brings back what it replaced.
+  Reverting a replacement brings back what it replaced. When records judge each
+  other in a circle, none came first, so all of those judgments count and `truth`
+  says `circular`.
 
 ## Storage
 
@@ -185,7 +208,7 @@ app.post("/compare", (request) => host.compare(request.body));
 
 // On each computer:
 const report = await syncLedger(ledger, { pull, push, compare });
-if (!report.complete) warn(report.rejected);
+if (report.rejected.length > 0) warn(report.rejected);
 ```
 
 Each side first sends what is new since last time. Then both add up what they
@@ -202,6 +225,8 @@ do not, the two list the parts that differ and send what is missing.
   replicas with the same events show the same records, statuses, and labels.
 - **One bad event holds up nothing else.** It is listed in `rejected` with the
   reason, `complete` is false until it goes through, and every sync tries again.
+  `complete` is also false, with nothing in `rejected`, when other computers kept
+  changing the host faster than this sync could follow. The next one goes on.
 - **Clocks may disagree.** Events are ordered by a hybrid logical clock. One
   from more than five minutes ahead is kept but cannot move other clocks.
 - **A host can have a host.** Any copy can serve others and sync with another.
@@ -212,9 +237,10 @@ from who signed in, not from the page.
 ### What a client can and cannot do
 
 Any client can add events. None can change or remove what is there: another
-event under the same id does not match it and is refused, and a client without
-`erasures` cannot erase, or claim that an event was erased elsewhere. Work on
-one page is bounded whatever it holds.
+event under the same id does not match it and is refused. A client without
+`erasures` cannot erase, claim that an event was erased elsewhere, or send
+something late that would take the revisions written from it along. Work on one
+page is bounded whatever it holds.
 
 Hashes do not prove who wrote something. A client can add events that claim to
 come from anyone, judge records wrongly, or claim a record's number with an
@@ -229,7 +255,8 @@ and lists such as areas and invariants combine. A field both changed shows the
 later value and is listed in `conflicts` with every candidate. `revise` then
 requires a choice for it, so an unrelated edit cannot settle it by accident.
 Values that consolidation wrote are not a disagreement: they give way to what
-someone wrote.
+someone wrote. When two computers had already merged the same edits separately,
+both count from that merge.
 
 Records have global ids. Labels such as `R12` are for people. If two computers
 hand out one number while offline, the earlier claim keeps it and the other
@@ -255,8 +282,9 @@ such a file keep its name, and `records` erases those.
 
 What remains is the event's id. It covers a random value that is erased with the
 content, so it cannot be used to guess what the event said. Stores rewrite their
-file to clear the text. If that was interrupted, or another process was reading
-the file, the next erasure, `maintainLedger`, or open finishes it.
+file to clear the text. If that was interrupted, or another process was using
+the file, `status().uncleared` is true until the next erasure, `maintainLedger`,
+or open finishes it.
 
 Erasure cannot reach a bundle or export that was already made.
 

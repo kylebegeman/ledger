@@ -1059,7 +1059,7 @@ Without --bundle, reads the Markdown records of the repository in the current
 directory. The repository is only read, and importing again updates the same
 records. --repository names it so that every checkout imports one set of
 records; it defaults to the project directory's name. The store is created
-when it does not exist.
+when it does not exist. Exits 1 when part of a bundle could not be read.
 ```
 
 | Flag | Value | Description |
