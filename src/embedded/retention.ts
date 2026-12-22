@@ -1,4 +1,5 @@
 import { clockAt, compareText } from "./identity.js";
+import { yieldToHost } from "./indexing.js";
 import type { Ledger } from "./ledger.js";
 import type { LedgerEvent, LedgerVector } from "./model.js";
 import { isUnderstood } from "./schema.js";
@@ -121,6 +122,7 @@ async function expireActivity(ledger: Ledger, before: string, acknowledged: Ledg
   for (let index = 0; index < expired.length; index += pageSize) {
     const events = expired.slice(index, index + pageSize);
     await ledger.putEvents({ events: [], withhold: withholdEvents(events, "expired") }, events);
+    await yieldToHost();
   }
   return expired.length;
 }

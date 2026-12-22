@@ -119,6 +119,11 @@ with owner-only permissions. Several processes can write to one store: each
 change is worked out against the state it commits to, and starts over when
 another process got there first.
 
+The included stores answer on the calling thread. Reads and writes take
+milliseconds, and long jobs such as rebuilding an index pause between batches so
+a server stays responsive. Use a small `maxEvents` in `syncLedger` when a host
+shares its thread with interactive work.
+
 The index is derived. `rebuildIndex()` recomputes it from the events, and it is
 rebuilt on open when its format changes.
 

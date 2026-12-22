@@ -64,8 +64,9 @@ describe("ledger memory", () => {
       console.log("done");
     `;
     const { build } = await import("esbuild");
-    const bundled = await build({ stdin: { contents: script, resolveDir: process.cwd(), loader: "ts" }, bundle: true, write: false, platform: "node", format: "esm" });
-    const { stdout } = await run(process.execPath, ["--input-type=module", "-e", bundled.outputFiles[0]!.text], { timeout: 20_000 });
+    const outfile = path.join(path.dirname(store), "run.mjs");
+    await build({ stdin: { contents: script, resolveDir: process.cwd(), loader: "ts" }, bundle: true, outfile, platform: "node", format: "esm" });
+    const { stdout } = await run(process.execPath, [outfile], { timeout: 20_000 });
     expect(stdout.trim()).toBe("done");
   });
 });
