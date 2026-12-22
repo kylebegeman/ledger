@@ -612,7 +612,7 @@ describe("consolidation", () => {
     const work = session(ledger, time, "run-1", "main");
     await work.edit("src/a.ts");
     await work.commit("1".repeat(40), "Straight to main", ["src/a.ts"]);
-    await work.recorder.pullRequest({ url: "https://example.com/pull/1", state: "open", branch: "feature" });
+    await work.recorder.pullRequest({ url: "https://example.com/pull/1", state: "open", branch: "main" });
     expect((await consolidateSession(ledger, { session: "session-1" }))[0]?.fields).toMatchObject({ outcome: "landed" });
     expect((await ledger.recordsForCommit("1".repeat(40)))[0]?.fields.pullRequests).toBeUndefined();
   });
@@ -859,6 +859,10 @@ describe("consolidation", () => {
       ["First part", "14", ["src/a.ts"], 1],
       ["Second part, with b", "235", ["src/a.ts", "src/b.ts"], 2],
     ]);
+    // Rebased again, the other way around.
+    await commit("6", "Second part, with b", ["src/a.ts", "src/b.ts"], ["8"], written[1]);
+    await commit("7", "First part", ["src/a.ts"], ["6"]);
+    expect((await consolidateSession(ledger, { session: "session-1" })).map(({ fields }) => fields.commits?.map((sha) => sha[0]).join(""))).toEqual(["147", "2356"]);
     // Any version that reaches the main branch means that the change did.
     await new LedgerRecorder(ledger, { origin: { ...human, branch: "main" } }).commits([{ sha: "5".repeat(40), subject: "Second part, with b", at: new Date(time.now()).toISOString() }]);
     expect((await consolidateSession(ledger, { session: "session-1" })).map(({ fields }) => fields.outcome)).toEqual(["completed", "landed"]);
@@ -893,6 +897,8 @@ describe("consolidation", () => {
     const change = (file: LedgerFileChange) => work.recorder.edit({ files: [file] }).then(() => time.advance(1_000));
     const open = async () => (await consolidateSession(ledger, { session: "session-1" })).at(-1)?.fields;
     await change({ path: "src/keep.ts", kind: "modified" });
+    // A host can call a new file modified until it knows better.
+    await change({ path: "scratch.ts", kind: "modified" });
     await change({ path: "scratch.ts", kind: "added" });
     await change({ path: "src/draft.ts", kind: "added" });
     expect((await open())?.files).toEqual(["scratch.ts", "src/draft.ts", "src/keep.ts"]);
@@ -1043,7 +1049,7 @@ describe("consolidation", () => {
     const target = await host.addKnowledge({ type: "regression", title: "It broke", body: [], origin: human });
     await everyone();
     for (const [index, record] of both.entries()) {
-      const own = { relations: [{ type: "fixes" as const, target: target.id }], tags: [`tag-${index}`], followUps: [{ text: `Later ${index}` }] };
+      const own = { relations: [{ type: "fixes" as const, target: target.id }, { type: "related" as const, target: both[1 - index]!.id }], tags: [`tag-${index}`], followUps: [{ text: `Later ${index}` }] };
       await [one, two][index]!.revise(record.id, own, { origin: human });
     }
     const settle = async (): Promise<number> => {
@@ -1064,10 +1070,12 @@ describe("consolidation", () => {
     // Someone who still has the other one open writes there. That is not lost, and what is removed here stays removed.
     const other = (await host.records({ kind: "receipt", status: ["superseded"] })).items[0]!;
     expect(other.truth.reason).toContain("is part of");
-    await one.revise(kept.id, { tags: ["tag-0"] }, { origin: human });
+    const [ownTag, copiedTag] = both[0]!.id === kept.id ? ["tag-0", "tag-1"] : ["tag-1", "tag-0"];
+    expect(kept.fields.relations?.filter((item) => item.target === kept.id)).toEqual([]);
+    await one.revise(kept.id, { tags: kept.fields.tags!.filter((tag) => tag !== copiedTag) }, { origin: human });
     await two.revise(other.id, { decisions: [...((other as LedgerReceipt).fields.decisions ?? []), { text: "Written late", basis: "authored" }] }, { origin: human });
     await settle();
-    expect(words((await host.record(kept.id)) as LedgerReceipt)).toMatchObject({ decisions: ["Decided on one", "Decided on two", "Written late"], tags: ["tag-0"] });
+    expect(words((await host.record(kept.id)) as LedgerReceipt)).toMatchObject({ decisions: ["Decided on one", "Decided on two", "Written late"], tags: [ownTag] });
     // Reverting the work does not bring the other receipt back.
     await session(one, time, "one").commit("1".repeat(40), "Both", ["src/one.ts", "src/two.ts"]);
     await session(one, time, "one").commit("2".repeat(40), 'Revert "Both"', ["src/one.ts", "src/two.ts"], ["1".repeat(40)]);
@@ -1092,8 +1100,10 @@ describe("consolidation", () => {
     expect(await one.record(receipt!.id)).toMatchObject({ truth: { status: "confirmed" }, conflicts: [{ field: "title" }] });
     await work.edit("src/a.ts");
     expect(await consolidateSession(one, { session: "session-1" })).toMatchObject([{ truth: { status: "unverified" }, conflicts: [{ field: "title", values: [{}, {}] }] }]);
+    // Nor does an explanation choose for them.
+    await work.explain({ title: "A third title", why: ["Because"] });
     await work.commit("1".repeat(40), "Commit", ["src/a.ts"]);
-    expect(await consolidateSession(one, { session: "session-1" })).toMatchObject([{ fields: { outcome: "completed", commits: ["1".repeat(40)] }, conflicts: [{ field: "title" }] }]);
+    expect(await consolidateSession(one, { session: "session-1" })).toMatchObject([{ fields: { outcome: "completed", why: [{ text: "Because" }], commits: ["1".repeat(40)] }, conflicts: [{ field: "title" }] }]);
     const last = await one.store.last();
     for (let round = 0; round < 3; round += 1) await consolidateSession(one, { session: "session-1" });
     expect(await one.store.last()).toBe(last);
@@ -1137,6 +1147,60 @@ describe("consolidation", () => {
     }
     expect(await host.store.last()).toBe(last);
     expect((await host.records({ limit: 500 })).items).toHaveLength(2);
+  });
+
+  it("gives a conversation its receipt back when it turns out to have made some of the edits", async () => {
+    const time = new TestTime();
+    const { one, two, host, everyone } = await twoComputers(time);
+    const commit = { sha: "1".repeat(40), subject: "Together", files: modified("src/a.ts", "src/b.ts"), at: new Date(time.now() + 5_000).toISOString() };
+    const [mine, theirs] = [new LedgerRecorder(one, { origin: { ...agent, session: "mine" } }), new LedgerRecorder(two, { origin: { ...agent, session: "theirs" } })];
+    await mine.edit({ files: modified("src/a.ts") });
+    await theirs.commits([commit]);
+    await consolidateSession(two, { session: "theirs" });
+    await everyone();
+    await mine.commits([commit]);
+    await consolidateSession(one, { session: "mine" });
+    await everyone();
+    expect((await host.records({ inForce: true })).items).toHaveLength(1);
+    // Its edits are reported late.
+    await theirs.edit({ files: modified("src/b.ts"), at: new Date(time.now()).toISOString() });
+    const settle = async (): Promise<number> => {
+      for (let round = 0; round < 3; round += 1) {
+        await consolidateSession(two, { session: "theirs" });
+        await consolidateSession(one, { session: "mine" });
+        await everyone();
+      }
+      return host.store.last();
+    };
+    const last = await settle();
+    expect((await host.records({ inForce: true })).items.map((record) => record.fields.origin.session).sort()).toEqual(["mine", "theirs"]);
+    expect(await settle()).toBe(last);
+  });
+
+  it("does not write the receipt of a commit again for another conversation once it is erased", async () => {
+    const time = new TestTime();
+    const ledger = await openTestLedger({ now: time.now });
+    const commit = { sha: "1".repeat(40), subject: "Private words", files: modified("src/a.ts"), at: new Date(time.now() + 5_000).toISOString() };
+    for (const name of ["mine", "theirs"]) {
+      const recorder = new LedgerRecorder(ledger, { origin: { ...agent, session: name } });
+      if (name === "mine") await recorder.edit({ files: commit.files });
+      await recorder.commits([commit]);
+    }
+    const [receipt] = await consolidateSession(ledger, { session: "mine" });
+    await ledger.erase({ records: [receipt!.id], reason: "Requested" });
+    for (const name of ["theirs", "mine"]) expect(await consolidateSession(ledger, { session: name })).toEqual([]);
+    expect((await ledger.records()).items).toEqual([]);
+  });
+
+  it("finds the request of a run even when it is reported after the edits", async () => {
+    const time = new TestTime();
+    const ledger = await openTestLedger({ now: time.now });
+    await session(ledger, time, "run-1").ask("Something else");
+    const work = session(ledger, time, "run-2");
+    await work.edit("src/a.ts");
+    await work.ask("Make uploads retry");
+    await work.edit("src/a.ts");
+    expect((await consolidateSession(ledger, { session: "session-1" }))[0]?.fields.request).toBe("Make uploads retry");
   });
 
   it("keeps everything that is written into one receipt at the same time", async () => {
