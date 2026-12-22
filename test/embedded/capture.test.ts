@@ -322,7 +322,12 @@ describe("catching up from Git", { timeout: 30_000 }, () => {
     await commit("by agent");
     await write("src/unsaved.ts", "x\n");
     // Loom was watching, so files an agent is still editing are not a gap.
+    git("tag", "-m", "First", "v1.0.0"); git("tag", "not-a-version"); git("tag", "web@1.1.0-beta.1");
     expect(await resumeCapture(ledger, { ...target, watched: true })).toEqual({ commits: 2 });
+    await resumeCapture(ledger, { ...target, watched: true });
+    const releases = (await ledger.activity({ types: ["release"] })).items.map((item) => item.activity.release);
+    expect(releases).toHaveLength(2);
+    expect(releases).toEqual(expect.arrayContaining([{ version: "v1.0.0", commit: git("rev-parse", "HEAD") }, { version: "web@1.1.0-beta.1", commit: git("rev-parse", "HEAD") }]));
     const [merge, last] = (await ledger.activity({ types: ["merge", "commit"], order: "oldest" })).items;
     expect(merge?.activity).toMatchObject({ type: "merge", summary: "Merge topic", origin: { actor: { kind: "human" } } });
     expect(merge?.activity.files?.map((file) => file.path)).toEqual(["src/one.ts", "src/three.ts", "src/two.ts"]);

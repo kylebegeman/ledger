@@ -99,7 +99,7 @@ async function unsentFrom(ledger: Ledger, acknowledged: LedgerVector | undefined
   return first;
 }
 
-/** Remove the oldest activity before a clock. Gaps stay, because they explain what is missing. */
+/** Remove the oldest activity before a clock. Gaps explain what is missing and releases divide the history, so both stay. */
 async function expireActivity(ledger: Ledger, before: string, acknowledged: LedgerVector | undefined, limit: number): Promise<number> {
   const { store } = ledger;
   const candidates: LedgerEvent[] = [];
@@ -112,7 +112,7 @@ async function expireActivity(ledger: Ledger, before: string, acknowledged: Ledg
       if (!tail) break;
       for (const event of events) {
         if (event.seq > last || event.clock >= before || found >= limit) continue;
-        if (event.body.kind !== "activity" || !isUnderstood(event.body) || event.body.activity.type === "gap") continue;
+        if (event.body.kind !== "activity" || !isUnderstood(event.body) || ["gap", "release"].includes(event.body.activity.type)) continue;
         candidates.push(event);
         found += 1;
       }
