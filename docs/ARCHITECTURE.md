@@ -880,6 +880,36 @@ static-reader model construction, and weighted search scoring against
 `performance.budgets`; `ledger doctor` includes the same result as a
 warning-level health signal.
 
+### Embedded Ledger
+
+`src/embedded/` is a second way to hold history, for applications that host
+projects (decision D010). [EMBEDDED.md](EMBEDDED.md) describes its behavior;
+this section says where things live. It shares the parser, path patterns, and
+errors with the rest of Ledger and never imports the renderer, the MCP server,
+or anything that reads files beside its module, so a host can bundle it. A
+test builds each entry point and checks that.
+
+- `model.ts` defines events and records, `schema.ts` checks events from other
+  replicas, and `identity.ts` holds ids, canonical hashing, and the hybrid
+  logical clock.
+- `store.ts` is the storage contract. `memoryStore.ts`, `fileStore.ts`, and
+  `sqliteStore.ts` implement it, and one test suite runs against all three.
+- `project.ts` folds a record's events into its current fields, conflicts, and
+  truth status. `indexing.ts` computes the index rows a batch changes, and can
+  rebuild the whole index. Both depend only on the set of events. A randomized
+  test syncs several replicas in different orders and compares them, and
+  compares the incremental index with a rebuilt one.
+- `ledger.ts` is the engine: writes, queries, erasure, and one writer at a time.
+- `exchange.ts` reads and applies sync pages. `synchronize.ts` adds the client
+  loop, the host, replica repair, and bundles.
+- `recorder.ts`, `policy.ts`, `redact.ts`, `consolidate.ts`, and
+  `gitHistory.ts` are capture. `briefing.ts` answers questions, `retention.ts`
+  limits size, and `repository.ts` converts to and from Markdown records.
+
+`entry/` holds the four public entry points. `ledger memory` is a thin set of
+operations over them with `workspace: "none"`, which keeps commands that take
+file paths off the HTTP API and out of delegation.
+
 ### Engine Server
 
 `ledger serve --api` starts the engine in `src/engine.ts`: one hardened loopback
@@ -901,7 +931,10 @@ Routes:
   operation is 404, a validation-blocked render is 409, other failures are 500.
 - `GET /events` is a server-sent event stream: `ready` on connect, then
   `records-changed` (cache hits, misses, removals), `rebuilt`, and
-  `rebuild-failed` as watched source records change, with heartbeats.
+  `rebuild-failed` as watched source records change, with heartbeats. Events
+  carry ids, and a client that reconnects with `Last-Event-ID` gets the ones it
+  missed. When the engine restarted or no longer keeps them, it sends `resync`,
+  and the client should read everything again.
 - `POST /mcp` is the MCP server over Streamable HTTP: 2026-07-28 requests
   per request with the same tools as `ledger mcp`, and 2025-era requests
   statelessly without the confirmed write tools. GET and DELETE, the 2025
@@ -934,7 +967,7 @@ The daemon record never carries a token; in network mode the CLI sends
 
 The reader reloads itself when served by the engine. Its runtime opens an
 `EventSource` on `/events` whenever the page is served over HTTP, announces
-`rebuilt` in the live status region, and reloads 150 ms later so the URL state
+`rebuilt` or `resync` in the live status region, and reloads 150 ms later so the URL state
 (filters, page, open record) survives. A `rebuild-failed` event leaves the last
 good render in place with a status message. Under a plain static server the
 stream answers 404 and the browser closes the source without retrying; from a

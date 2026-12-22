@@ -1,0 +1,178 @@
+import { execFile } from "node:child_process";
+import { stat } from "node:fs/promises";
+import path from "node:path";
+import { promisify } from "node:util";
+import { LedgerError } from "../machine.js";
+import { sha256 } from "./identity.js";
+import type { Ledger } from "./ledger.js";
+import type { LedgerFileChange, LedgerOrigin } from "./model.js";
+import type { LedgerCapturePolicy } from "./policy.js";
+import { LedgerRecorder, type CommitInput } from "./recorder.js";
+
+const run = promisify(execFile);
+
+async function git(root: string, args: readonly string[]): Promise<string> {
+  const { stdout } = await run("git", ["-c", "core.quotePath=false", ...args], {
+    cwd: root,
+    maxBuffer: 256 * 1024 * 1024,
+    env: { ...process.env, GIT_OPTIONAL_LOCKS: "0", LC_ALL: "C" },
+  });
+  return stdout;
+}
+
+async function tryGit(root: string, args: readonly string[]): Promise<string | undefined> {
+  try {
+    return await git(root, args);
+  } catch {
+    return undefined;
+  }
+}
+
+const commitPattern = /^[0-9a-f]{40,64}$/;
+
+export interface ReadCommitsOptions {
+  readonly root: string;
+  /** Leave out commits reachable from here. */
+  readonly since?: string;
+  readonly until?: string;
+  readonly limit?: number;
+}
+
+/** Commits with their changed files, oldest first. */
+export async function readCommits(options: ReadCommitsOptions): Promise<readonly CommitInput[]> {
+  const until = options.until ?? "HEAD";
+  for (const revision of [options.since, until]) {
+    if (revision !== undefined && (revision.startsWith("-") || /[\s\0]/.test(revision))) {
+      throw new LedgerError("invalid-argument", `Not a Git revision: ${revision}`);
+    }
+  }
+  const range = options.since ? [`${options.since}..${until}`] : [until];
+  const output = await git(options.root, [
+    "log",
+    `--max-count=${Math.max(1, Math.floor(options.limit ?? 500))}`,
+    "--no-renames",
+    "--no-ext-diff",
+    "--raw",
+    "--numstat",
+    "--abbrev=40",
+    "--format=%x1e%H%x1f%P%x1f%cI%x1f%s%x1f%b%x1d",
+    ...range,
+    "--",
+  ]);
+  return output
+    .split("\x1e")
+    .slice(1)
+    .map(parseCommit)
+    .reverse();
+}
+
+function parseCommit(text: string): CommitInput {
+  const end = text.indexOf("\x1d");
+  const [sha = "", parents = "", at = "", subject = "", body = ""] = text.slice(0, end).split("\x1f");
+  const files = new Map<string, LedgerFileChange>();
+  for (const line of text.slice(end + 1).split("\n")) {
+    const raw = /^:\d+ \d+ [0-9a-f]+ [0-9a-f]+ ([A-Z])\d*\t(.+)$/.exec(line);
+    if (raw && !raw[2]?.startsWith('"')) {
+      const kind = raw[1] === "A" ? "added" : raw[1] === "D" ? "deleted" : "modified";
+      files.set(raw[2] as string, { path: raw[2] as string, kind });
+      continue;
+    }
+    const counts = /^(\d+|-)\t(\d+|-)\t(.+)$/.exec(line);
+    const file = counts ? files.get(counts[3] as string) : undefined;
+    if (!counts || !file) continue;
+    files.set(file.path, counts[1] === "-" ? { ...file, omitted: "binary" } : { ...file, additions: Number(counts[1]), deletions: Number(counts[2]) });
+  }
+  const reverts = [...body.matchAll(/This reverts commit ([0-9a-f]{40,64})/g)].map((match) => match[1] as string);
+  return {
+    sha,
+    subject: subject || sha.slice(0, 12),
+    at,
+    parents: parents.split(" ").filter(Boolean),
+    files: [...files.values()],
+    ...(reverts.length > 0 ? { reverts } : {}),
+  };
+}
+
+export interface CaptureTarget {
+  readonly root: string;
+  /** Names this checkout in the Ledger, for example a worktree id. */
+  readonly checkout: string;
+  readonly origin: LedgerOrigin;
+  readonly policy?: LedgerCapturePolicy;
+}
+
+interface CaptureCheckpoint {
+  readonly at: string;
+  readonly head?: string;
+  readonly tree?: string;
+}
+
+export interface ResumeResult {
+  readonly commits: number;
+  readonly gap?: "recorder-offline" | "history-rewritten";
+}
+
+/** Remember the state of a checkout, so the next start can tell what happened in between. */
+export async function checkpointCapture(ledger: Ledger, target: Pick<CaptureTarget, "root" | "checkout">): Promise<void> {
+  const state = await checkoutState(target.root);
+  const checkpoint: CaptureCheckpoint = { at: new Date(ledger.now()).toISOString(), ...state };
+  await ledger.exclusive(() => ledger.store.commit({ meta: { [checkpointKey(target.checkout)]: JSON.stringify(checkpoint) } }));
+}
+
+/**
+ * Catch up with a checkout after nobody was watching. Commits come back from
+ * Git. Uncommitted edits that were overwritten cannot, so a changed working
+ * tree is recorded as a gap instead of being passed off as complete history.
+ */
+export async function resumeCapture(ledger: Ledger, target: CaptureTarget): Promise<ResumeResult> {
+  const saved = await ledger.store.meta(checkpointKey(target.checkout));
+  const previous = saved ? (JSON.parse(saved) as CaptureCheckpoint) : undefined;
+  const current = await checkoutState(target.root);
+  const branch = (await tryGit(target.root, ["symbolic-ref", "--short", "-q", "HEAD"]))?.trim();
+  const recorder = new LedgerRecorder(ledger, {
+    origin: { ...target.origin, ...(branch ? { branch } : {}) },
+    ...(target.policy ? { policy: target.policy } : {}),
+  });
+  let result: ResumeResult = { commits: 0 };
+  if (previous) {
+    const to = new Date(ledger.now()).toISOString();
+    const rewritten =
+      previous.head !== undefined &&
+      previous.head !== current.head &&
+      (current.head === undefined || (await tryGit(target.root, ["merge-base", "--is-ancestor", previous.head, current.head])) === undefined);
+    const commits = previous.head && current.head && previous.head !== current.head
+      ? await readCommits({ root: target.root, since: previous.head, until: current.head })
+      : [];
+    await recorder.commits(commits);
+    const gap = rewritten ? "history-rewritten" : previous.tree !== current.tree ? "recorder-offline" : undefined;
+    if (gap) {
+      await recorder.gap(
+        { reason: gap, from: previous.at, to, recoveredCommits: commits.length },
+        gap === "history-rewritten"
+          ? "The branch history was rewritten while nothing was recording."
+          : "Files changed while nothing was recording. Edits that were overwritten are not in this history.",
+      );
+    }
+    result = { commits: commits.length, ...(gap ? { gap } : {}) };
+  }
+  await checkpointCapture(ledger, target);
+  return result;
+}
+
+function checkpointKey(checkout: string): string {
+  return `checkpoint:${checkout}`;
+}
+
+async function checkoutState(root: string): Promise<{ readonly head?: string; readonly tree?: string }> {
+  const head = (await tryGit(root, ["rev-parse", "--verify", "-q", "HEAD"]))?.trim();
+  const status = await tryGit(root, ["status", "--porcelain=v1", "-z", "--untracked-files=normal", "--no-renames"]);
+  if (status === undefined) return {};
+  const entries = status.split("\0").filter(Boolean);
+  const states = await Promise.all(
+    entries.slice(0, 2_000).map(async (entry) => {
+      const file = await stat(path.join(root, entry.slice(3))).catch(() => undefined);
+      return `${entry}\0${file ? `${file.size}:${file.mtimeMs}` : "missing"}`;
+    }),
+  );
+  return { ...(head && commitPattern.test(head) ? { head } : {}), tree: sha256([String(entries.length), ...states].join("\0")) };
+}

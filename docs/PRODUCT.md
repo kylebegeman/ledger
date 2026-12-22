@@ -52,6 +52,10 @@ Markdown is intentionally the source format because it is:
 
 Generated files are allowed, but they are derived from the Markdown source.
 
+An application that hosts projects can also embed Ledger with its own storage.
+There an event log is the source, and it exports to the same Markdown. See
+[EMBEDDED.md](EMBEDDED.md).
+
 ## Relationship To docs/
 
 Ledger does not replace all project documentation. It replaces the unstructured

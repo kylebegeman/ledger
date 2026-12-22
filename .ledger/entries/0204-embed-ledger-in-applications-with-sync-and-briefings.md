@@ -1,0 +1,138 @@
+---
+id: "0204"
+kind: "change"
+title: "Embed Ledger in applications with sync and briefings"
+date: "2026-12-22"
+updated: "2026-12-22"
+status: "landed"
+areas:
+  - "architecture"
+  - "sync"
+  - "agents"
+files:
+  - "README.md"
+  - "docs/API.md"
+  - "docs/ARCHITECTURE.md"
+  - "docs/EMBEDDED.md"
+  - "docs/PRODUCT.md"
+  - "docs/ROADMAP.md"
+  - "package.json"
+  - "src/embedded/**"
+  - "src/machine.ts"
+  - "test/embedded/**"
+symbols:
+  - "openLedger"
+  - "syncLedger"
+  - "consolidateSession"
+  - "buildBriefing"
+  - "LedgerRecorder"
+docs:
+  - "docs/API.md"
+  - "docs/ARCHITECTURE.md"
+  - "docs/EMBEDDED.md"
+  - "docs/PRODUCT.md"
+  - "docs/ROADMAP.md"
+docsImpact:
+  status: "updated"
+  reason: "EMBEDDED.md documents the embedded Ledger, and the architecture, API, product, roadmap, and README docs point to it."
+  docs:
+    - "docs/EMBEDDED.md"
+    - "docs/ARCHITECTURE.md"
+    - "docs/API.md"
+    - "docs/PRODUCT.md"
+    - "docs/ROADMAP.md"
+    - "README.md"
+commits: []
+decisions:
+  - "D010"
+---
+
+# 0204: Embed Ledger in applications with sync and briefings
+
+## Summary
+
+`@kylebegeman/ledger/engine`, `/capture`, `/sync`, and `/context` let an
+application keep a project's history itself, without a repository. Activity,
+receipts, and knowledge are separate levels over an append-only event log with
+SQLite, file, and memory stores.
+
+- Capture records requests, edits, commands, commits, and releases, redacts
+  credentials, and consolidates activity into receipts without a model.
+- Sync keeps several computers level through a host. It survives interruption,
+  refuses history with holes, merges concurrent edits by field, and repairs a
+  replica that was cloned or restored.
+- Truth status follows confirmations, replacements, and reverts, and an agent
+  cannot confirm its own claim without observed evidence.
+- Context answers questions with sourced lines inside a token budget.
+- `importRepository` and `exportRepository` convert to and from Markdown.
+
+## Why
+
+Loom needs every project to have a Ledger on every computer, without writing
+into repositories. Sequential receipt ids, repository discovery, and a refresh
+stream without replay could not support that. Decision D010 records the choice
+and the rejected alternatives.
+
+## Changed Files
+
+### Event log and stores
+
+- Files: `src/embedded/**`, `src/machine.ts`, `test/embedded/**`
+- Changed: The engine, three stores behind one contract, and their tests. New
+  error codes: `confirmation-needs-evidence`, `history-diverged`,
+  `record-conflict`, `store-conflict`, and `sync-incompatible`.
+- Anchor: `openLedger`, `LedgerStore`, `foldRecord`, `resolveTruth`, `applyPage`
+- On conflict: Views must stay functions of the event set. Anything that
+  depends on arrival order makes replicas disagree.
+
+### Package entry points
+
+- Files: `package.json`
+- Changed: Four subpath exports.
+- Anchor: `./engine`
+- On conflict: Keep the entry points free of assets, `import.meta`, the
+  renderer, and MCP.
+
+### Docs
+
+- Files: `docs/EMBEDDED.md`, `docs/ARCHITECTURE.md`, `docs/API.md`,
+  `docs/PRODUCT.md`, `docs/ROADMAP.md`, `README.md`
+- Changed: The embedded guide, its place in the architecture, and pointers.
+- Anchor: `Embedded Ledger`
+- On conflict: Keep the limits stated in EMBEDDED.md, such as overwritten edits
+  that cannot be recovered and secrets that redaction can miss.
+
+## Behavior And UX Impact
+
+Existing commands, records, and the reader behave as before. Applications can
+embed Ledger with no new dependency.
+
+## Invariants
+
+- Replicas that hold the same events show the same records, statuses, labels,
+  and conflicts, whatever order the events arrived in.
+- An event is accepted only when every earlier event of its replica is
+  accounted for.
+- Text is redacted before it is hashed or stored.
+- Erased content does not come back, including from a replica that was offline.
+- Retention never removes receipts, knowledge, or history the host has not
+  acknowledged.
+- Consolidation never replaces a statement or title that someone wrote.
+- An agent's confirmation without observed evidence never counts, on any
+  replica.
+- The entry points bundle into one file that loads nothing beside it.
+
+## Verification
+
+- `npx vitest run test/embedded`
+- `npm run ci`
+
+## Notes
+
+On an M-series Mac with 60,000 edits and 3,000 receipts in a 148 MB SQLite
+file, recording a turn took under 1 ms, a briefing 25 ms, a search 2 to 4 ms,
+and a sync with nothing new 0.1 ms. Sending the whole history to an empty host
+took 8 seconds.
+
+Redaction found credential-shaped text in about 0.07% of the lines of a
+1.1-million-line codebase, nearly all of it test fixtures.
