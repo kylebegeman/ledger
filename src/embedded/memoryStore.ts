@@ -1,10 +1,15 @@
+import { LedgerError } from "../machine.js";
 import { compareText } from "./identity.js";
-import { eventId, type LedgerEvent, type LedgerVector, type LedgerWithheldRange } from "./model.js";
+import { eventId, shortHash, type LedgerEvent, type LedgerHeads, type LedgerWithheldRange } from "./model.js";
 import {
   eventBlobs,
+  eventParents,
   eventSubject,
   mergeRanges,
+  rangeHash,
+  sliceRange,
   storeConflict,
+  withheldAt,
   type LedgerFindQuery,
   type LedgerIndexRow,
   type LedgerIndexScope,
@@ -26,24 +31,36 @@ export class MemoryLedgerStore implements LedgerStore {
   readonly durableIndex: boolean = true;
 
   protected readonly metadata = new Map<string, string>();
-  protected readonly heads = new Map<string, number>();
+  protected readonly last = new Map<string, number>();
   protected readonly log = new Map<string, Map<number, LedgerEvent>>();
   protected readonly blobData = new Map<string, StoredBlob>();
   protected ranges: readonly LedgerWithheldRange[] = [];
 
+  protected commits = 0;
+
   private readonly subjects = new Map<string, Set<string>>();
   private readonly blobRefs = new Map<string, Set<string>>();
+  private readonly links = new Map<string, Set<string>>();
   private readonly index: Readonly<Record<LedgerIndexScope, Map<string, LedgerIndexRow>>> = {
     activity: new Map(),
     record: new Map(),
   };
 
+  async generation(): Promise<number> {
+    return this.commits;
+  }
+
   async meta(key: string): Promise<string | undefined> {
     return this.metadata.get(key);
   }
 
-  async vector(): Promise<LedgerVector> {
-    return Object.fromEntries([...this.heads].sort(([left], [right]) => compareText(left, right)));
+  async heads(): Promise<LedgerHeads> {
+    const heads = [...this.last].sort(([left], [right]) => compareText(left, right));
+    return Object.fromEntries(heads.map(([replica, seq]) => [replica, { seq, hash: this.hashOf(replica, seq) ?? "" }]));
+  }
+
+  async hashAt(replica: string, seq: number): Promise<string | undefined> {
+    return this.hashOf(replica, seq);
   }
 
   async event(replica: string, seq: number): Promise<LedgerEvent | undefined> {
@@ -52,7 +69,7 @@ export class MemoryLedgerStore implements LedgerStore {
 
   async events(replica: string, after: number, limit: number): Promise<readonly LedgerEvent[]> {
     const events = this.log.get(replica);
-    const head = this.heads.get(replica) ?? 0;
+    const head = this.last.get(replica) ?? 0;
     const found: LedgerEvent[] = [];
     if (!events) return found;
     for (let seq = after + 1; seq <= head && found.length < limit; seq += 1) {
@@ -63,12 +80,11 @@ export class MemoryLedgerStore implements LedgerStore {
   }
 
   async about(subject: string): Promise<readonly LedgerEvent[]> {
-    const events = [...(this.subjects.get(subject) ?? [])].flatMap((id) => {
-      const separator = id.lastIndexOf(":");
-      const event = this.log.get(id.slice(0, separator))?.get(Number(id.slice(separator + 1)));
-      return event ? [event] : [];
-    });
-    return events.sort((left, right) => compareText(left.clock, right.clock));
+    return this.read(this.subjects.get(subject));
+  }
+
+  async children(event: string): Promise<readonly LedgerEvent[]> {
+    return this.read(this.links.get(event));
   }
 
   async withheld(replica?: string): Promise<readonly LedgerWithheldRange[]> {
@@ -136,32 +152,38 @@ export class MemoryLedgerStore implements LedgerStore {
     };
   }
 
-  async commit(batch: LedgerStoreBatch): Promise<void> {
+  async commit(batch: LedgerStoreBatch): Promise<number> {
     this.check(batch);
     this.apply(batch);
+    this.commits += 1;
+    return this.commits;
   }
 
-  async compact(): Promise<void> {}
+  async compact(_options?: { readonly scrub?: boolean }): Promise<void> {}
 
   async close(): Promise<void> {}
 
   /** Fail before anything changes, so a rejected batch leaves no trace. */
   protected check(batch: LedgerStoreBatch): void {
-    for (const [replica, seq] of Object.entries(batch.expect ?? {})) {
-      if ((this.heads.get(replica) ?? 0) !== seq) throw storeConflict(replica);
+    if (batch.generation !== this.commits) throw storeConflict();
+    for (const { replica, seq } of batch.events ?? []) {
+      const replaced = batch.truncate?.replica === replica && seq >= batch.truncate.from;
+      if (!replaced && this.log.get(replica)?.has(seq)) throw new LedgerError("integrity-baseline-invalid", `${replica}:${seq} is already stored`);
     }
   }
 
-  protected apply(batch: LedgerStoreBatch): void {
+  protected apply(batch: Omit<LedgerStoreBatch, "generation">): void {
     if (batch.truncate) this.truncate(batch.truncate.replica, batch.truncate.from);
     for (const event of batch.events ?? []) {
       let events = this.log.get(event.replica);
       if (!events) this.log.set(event.replica, (events = new Map()));
       events.set(event.seq, event);
       this.advance(event.replica, event.seq);
-      const subject = eventSubject(event.body);
-      if (subject) link(this.subjects, subject, eventId(event));
-      for (const hash of eventBlobs(event.body)) link(this.blobRefs, hash, eventId(event));
+      this.label(event);
+    }
+    for (const event of batch.relabel ?? []) {
+      this.unlabel(event);
+      this.label(event);
     }
     if (batch.withhold && batch.withhold.length > 0) {
       for (const range of batch.withhold) {
@@ -191,14 +213,44 @@ export class MemoryLedgerStore implements LedgerStore {
 
   /** Forget everything, to load it again. */
   protected reset(): void {
-    for (const map of [this.metadata, this.heads, this.log, this.blobData, this.subjects, this.blobRefs, this.index.activity, this.index.record]) {
+    for (const map of [this.metadata, this.last, this.log, this.blobData, this.subjects, this.blobRefs, this.links, this.index.activity, this.index.record]) {
       map.clear();
     }
     this.ranges = [];
+    this.commits = 0;
   }
 
   private advance(replica: string, seq: number): void {
-    if (seq > (this.heads.get(replica) ?? 0)) this.heads.set(replica, seq);
+    if (seq > (this.last.get(replica) ?? 0)) this.last.set(replica, seq);
+  }
+
+  private hashOf(replica: string, seq: number): string | undefined {
+    const event = this.log.get(replica)?.get(seq);
+    if (event) return shortHash(event.hash);
+    const range = withheldAt(this.ranges, replica, seq);
+    return range ? rangeHash(range, seq) : undefined;
+  }
+
+  private read(ids: ReadonlySet<string> | undefined): readonly LedgerEvent[] {
+    const events = [...(ids ?? [])].flatMap((id) => {
+      const separator = id.lastIndexOf(":");
+      const event = this.log.get(id.slice(0, separator))?.get(Number(id.slice(separator + 1)));
+      return event ? [event] : [];
+    });
+    return events.sort((left, right) => compareText(left.clock, right.clock));
+  }
+
+  private label(event: LedgerEvent): void {
+    const id = eventId(event);
+    const subject = eventSubject(event.body);
+    if (subject) link(this.subjects, subject, id);
+    for (const hash of eventBlobs(event.body)) link(this.blobRefs, hash, id);
+    for (const parent of eventParents(event.body)) link(this.links, parent, id);
+  }
+
+  private unlabel(event: LedgerEvent): void {
+    const id = eventId(event);
+    for (const map of [this.subjects, this.links]) for (const ids of map.values()) ids.delete(id);
   }
 
   private forget(replica: string, seq: number, dropBlobs: boolean): void {
@@ -207,6 +259,7 @@ export class MemoryLedgerStore implements LedgerStore {
     if (!events || !event) return;
     events.delete(seq);
     this.subjects.get(eventSubject(event.body))?.delete(eventId(event));
+    for (const parent of eventParents(event.body)) this.links.get(parent)?.delete(eventId(event));
     for (const hash of eventBlobs(event.body)) {
       const refs = this.blobRefs.get(hash);
       refs?.delete(eventId(event));
@@ -218,10 +271,10 @@ export class MemoryLedgerStore implements LedgerStore {
     for (const seq of [...(this.log.get(replica)?.keys() ?? [])]) if (seq >= from) this.forget(replica, seq, false);
     this.ranges = this.ranges.flatMap((range) => {
       if (range.replica !== replica || range.last < from) return [range];
-      return range.first < from ? [{ ...range, last: from - 1 }] : [];
+      return range.first < from ? [sliceRange(range, range.first, from - 1)] : [];
     });
-    if (from <= 1) this.heads.delete(replica);
-    else this.heads.set(replica, Math.min(this.heads.get(replica) ?? 0, from - 1));
+    if (from <= 1) this.last.delete(replica);
+    else this.last.set(replica, Math.min(this.last.get(replica) ?? 0, from - 1));
   }
 }
 

@@ -5,7 +5,7 @@ import type { LedgerReceiptFields, LedgerRelationType, LedgerStatement } from ".
 import {
   foldRecord,
   isInForce,
-  resolveTruth,
+  resolveTruths,
   type FoldedRecord,
   type LedgerKnowledge,
   type LedgerReceipt,
@@ -14,6 +14,7 @@ import {
   type TruthGraph,
 } from "./project.js";
 import { eachEvent } from "./indexing.js";
+import { isUnderstood } from "./schema.js";
 import { clip, estimateTextTokens } from "./text.js";
 
 /** One sourced line of a briefing. */
@@ -344,7 +345,7 @@ export async function reconstructAt(ledger: Ledger, at: string): Promise<LedgerS
   let commit: { readonly at: string; readonly value: string } | undefined;
   await eachEvent(ledger.store, async (events) => {
     for (const { at: happened, body } of events) {
-      if (happened > moment) continue;
+      if (happened > moment || !isUnderstood(body)) continue;
       if (body.kind === "receipt" || body.kind === "knowledge") subjects.add(body.record);
       if (body.kind !== "activity") continue;
       if (body.activity.release && (!release || release.at <= happened)) release = { at: happened, value: body.activity.release.version };
@@ -352,17 +353,24 @@ export async function reconstructAt(ledger: Ledger, at: string): Promise<LedgerS
     }
   });
   const folded = new Map<string, FoldedRecord>();
+  const judges = new Map<string, readonly FoldedRecord[]>();
   for (const id of [...subjects].sort()) {
     const record = foldRecord(id, (await ledger.store.about(id)).filter((event) => event.at <= moment));
-    if (record) folded.set(id, record);
+    if (!record) continue;
+    folded.set(id, record);
+    for (const target of new Set(record.relations.map(({ relation }) => relation.target))) judges.set(target, [...(judges.get(target) ?? []), record]);
   }
   const graph: TruthGraph = {
     record: async (id) => folded.get(id),
-    sources: async (id) => [...folded.values()].filter((record) => record.relations.some(({ relation }) => relation.target === id)),
+    sources: async (id) => judges.get(id) ?? [],
   };
-  const records = await Promise.all(
-    [...folded.values()].map(async (record) => ({ id: record.id, kind: record.kind, title: record.fields.title, truth: await resolveTruth(record, graph) })),
-  );
+  const truths = await resolveTruths(folded.keys(), graph);
+  const records = [...folded.values()].map((record) => ({
+    id: record.id,
+    kind: record.kind,
+    title: record.fields.title,
+    truth: truths.get(record.id) as LedgerTruth,
+  }));
   return {
     at: moment,
     records,

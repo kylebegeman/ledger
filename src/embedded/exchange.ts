@@ -1,15 +1,19 @@
 import { LedgerError } from "../machine.js";
 import { canonicalJson, sha256 } from "./identity.js";
-import { ErasureFilter } from "./indexing.js";
+import { ErasureFilter, erasedDescendants } from "./indexing.js";
 import type { Ledger } from "./ledger.js";
 import {
   eventId,
+  parseEventId,
+  shortHash,
+  shortHashLength,
   type LedgerEvent,
-  type LedgerVector,
+  type LedgerHead,
+  type LedgerHeads,
   type LedgerWithheldRange,
 } from "./model.js";
-import { maxBlobBytes, parseEvent, parseWithheldRange } from "./schema.js";
-import { clockedBlobs, eventBlobs, withheldAt } from "./store.js";
+import { isUnderstood, maxBlobBytes, maxRangeEvents, parseEvent, parseWithheldRange } from "./schema.js";
+import { clockedBlobs, eventBlobs, eventParents, mergeRanges, rangeHash, sliceRange, withheldAt, withholdEvents } from "./store.js";
 
 export const ledgerSyncProtocol = 1 as const;
 
@@ -21,18 +25,22 @@ export interface LedgerSyncPage {
   readonly withheld: readonly LedgerWithheldRange[];
   /** Patches and output the events refer to, base64 encoded. */
   readonly blobs: readonly { readonly hash: string; readonly data: string }[];
-  /** What the sender holds in total. */
-  readonly head: LedgerVector;
+  /** Where each log the sender holds ends. */
+  readonly heads: LedgerHeads;
+  /** Replicas the sender writes, or wrote, itself. */
+  readonly owned: readonly string[];
+  /** Replicas whose history differs from the reader's, which are left out of the page. */
+  readonly divergences: readonly LedgerDivergence[];
   readonly more: boolean;
 }
 
 export interface ReadPageOptions {
-  /** What the reader already has. */
-  readonly since: LedgerVector;
+  /** Where the reader's copy of each log ends. */
+  readonly since: LedgerHeads;
   readonly maxEvents?: number;
   readonly maxBytes?: number;
-  /** Only these replicas' events, for example a client's own. */
-  readonly replicas?: readonly string[];
+  /** Replicas to leave out, for example ones that cannot make progress. */
+  readonly exclude?: readonly string[];
 }
 
 export interface LedgerGap {
@@ -44,8 +52,14 @@ export interface LedgerGap {
 
 export interface LedgerDivergence {
   readonly replica: string;
-  /** Two copies of this replica's history differ at or before this sequence number. */
+  /** Two copies of this replica's history differ at this sequence number, and maybe before it. */
   readonly seq: number;
+}
+
+export interface LedgerRejection {
+  readonly replica: string;
+  readonly seq: number;
+  readonly reason: string;
 }
 
 export interface LedgerApplyResult {
@@ -55,57 +69,72 @@ export interface LedgerApplyResult {
   /** History the sender skipped. Nothing after a gap is accepted. */
   readonly gaps: readonly LedgerGap[];
   readonly divergences: readonly LedgerDivergence[];
-  readonly rejected: readonly { readonly replica: string; readonly seq: number; readonly reason: string }[];
+  /** Events that were not accepted. Nothing after one is accepted either. */
+  readonly rejected: readonly LedgerRejection[];
   /** Events whose clock is implausibly far ahead of this computer. They are kept. */
   readonly skewed: number;
-  readonly vector: LedgerVector;
+  /** Where each log ends after the page. */
+  readonly heads: LedgerHeads;
 }
 
 const defaultPageEvents = 500;
+/** One event with its patches always fits in this. */
 const defaultPageBytes = 1024 * 1024;
 export const maxPageEvents = 2_000;
-
-type LogItem =
-  | { readonly first: number; readonly event: LedgerEvent }
-  | { readonly first: number; readonly range: LedgerWithheldRange };
+const maxPageRanges = 20_000;
 
 /** Read what a replica is missing. A page always makes progress, however large one event is. */
 export async function readPage(ledger: Ledger, options: ReadPageOptions): Promise<LedgerSyncPage> {
   const { store } = ledger;
   const maxEvents = Math.min(Math.max(1, options.maxEvents ?? defaultPageEvents), maxPageEvents);
   const maxBytes = Math.max(1, options.maxBytes ?? defaultPageBytes);
-  const head = await store.vector();
+  const heads = await store.heads();
   const events: LedgerEvent[] = [];
   const withheld: LedgerWithheldRange[] = [];
+  const divergences: LedgerDivergence[] = [];
   const blobs = new Map<string, string>();
   let bytes = 0;
   let more = false;
-  for (const [replica, last] of Object.entries(head)) {
-    if (options.replicas && !options.replicas.includes(replica)) continue;
-    const since = options.since[replica] ?? 0;
-    if (since >= last) continue;
-    const ranges = (await store.withheld(replica)).filter((range) => range.last > since);
-    let next = since + 1;
-    const skip = (): void => {
-      for (let range = withheldAt(ranges, replica, next); range; range = withheldAt(ranges, replica, next)) {
-        withheld.push({ ...range, first: next });
+  const full = (size: number): boolean =>
+    events.length + withheld.length > 0 && (events.length >= maxEvents || withheld.length >= maxPageRanges || bytes + size > maxBytes);
+
+  for (const [replica, head] of Object.entries(heads)) {
+    if (options.exclude?.includes(replica)) continue;
+    const since = options.since[replica];
+    if (since && since.seq > 0 && since.seq <= head.seq && (await store.hashAt(replica, since.seq)) !== since.hash) {
+      divergences.push({ replica, seq: since.seq });
+      continue;
+    }
+    let next = (since?.seq ?? 0) + 1;
+    if (more || next > head.seq) continue;
+    const ranges = (await store.withheld(replica)).filter((range) => range.last >= next);
+    const missing = (): LedgerError =>
+      new LedgerError("integrity-baseline-invalid", `${replica}:${next} is missing from this Ledger`, { replica, seq: next });
+    while (next <= head.seq && !more) {
+      const range = withheldAt(ranges, replica, next);
+      if (range) {
+        const size = (range.last - next + 1) * shortHashLength + 150;
+        if (full(size)) {
+          more = true;
+          break;
+        }
+        withheld.push(sliceRange(range, next, range.last));
+        bytes += size;
         next = range.last + 1;
+        continue;
       }
-    };
-    skip();
-    while (next <= last && !more) {
       const batch = await store.events(replica, next - 1, Math.min(200, maxEvents - events.length + 1));
-      if (batch.length === 0) throw new LedgerError("integrity-baseline-invalid", `${replica}:${next} is missing from this Ledger`, { replica, seq: next });
+      if (batch[0]?.seq !== next) throw missing();
       for (const event of batch) {
-        skip();
-        if (event.seq !== next) throw new LedgerError("integrity-baseline-invalid", `${replica}:${next} is missing from this Ledger`, { replica, seq: next });
+        // A range starts here, and the outer loop reads it.
+        if (event.seq !== next) break;
         const added = new Map<string, string>();
         for (const hash of eventBlobs(event.body)) {
           const data = blobs.has(hash) ? undefined : await store.blob(hash);
           if (data) added.set(hash, Buffer.from(data).toString("base64"));
         }
         const size = JSON.stringify(event).length + [...added.values()].reduce((sum, data) => sum + data.length, 0);
-        if (events.length > 0 && (events.length >= maxEvents || bytes + size > maxBytes)) {
+        if (full(size)) {
           more = true;
           break;
         }
@@ -114,9 +143,7 @@ export async function readPage(ledger: Ledger, options: ReadPageOptions): Promis
         bytes += size;
         next += 1;
       }
-      skip();
     }
-    if (more) break;
   }
   return {
     protocol: ledgerSyncProtocol,
@@ -124,7 +151,9 @@ export async function readPage(ledger: Ledger, options: ReadPageOptions): Promis
     events,
     withheld,
     blobs: [...blobs].map(([hash, data]) => ({ hash, data })),
-    head,
+    heads,
+    owned: ledger.ownedReplicas,
+    divergences,
     more,
   };
 }
@@ -132,9 +161,15 @@ export async function readPage(ledger: Ledger, options: ReadPageOptions): Promis
 export interface ApplyPageOptions {
   /** Accept events written by these replicas only, such as those a client owns. */
   readonly replicas?: readonly string[];
+  /** Accept erasures. They remove history written by others, so a host decides who may send them. */
+  readonly erasures?: boolean;
   /** Accept a page from a Ledger with another id, to join two histories. */
   readonly anyLedger?: boolean;
 }
+
+type LogItem =
+  | { readonly first: number; readonly event: LedgerEvent }
+  | { readonly first: number; readonly range: LedgerWithheldRange };
 
 /**
  * Store a page. Applying a page twice changes nothing, a replica's events are
@@ -143,140 +178,169 @@ export interface ApplyPageOptions {
  */
 export async function applyPage(ledger: Ledger, page: LedgerSyncPage, options: ApplyPageOptions = {}): Promise<LedgerApplyResult> {
   checkPage(ledger, page, options);
-  return ledger.exclusive(async () => {
-    const { store } = ledger;
-    const vector: Record<string, number> = { ...(await store.vector()) };
-    const accepted: LedgerEvent[] = [];
-    const withhold: LedgerWithheldRange[] = [];
-    const removed = new Map<string, LedgerEvent>();
-    const gaps: LedgerGap[] = [];
-    const divergences: LedgerDivergence[] = [];
-    const rejected: { replica: string; seq: number; reason: string }[] = [];
-    let duplicates = 0;
-    let skewed = 0;
-
-    // Erasures in this page also apply to the events that arrive with it.
-    const incoming = page.events.flatMap((raw) => {
-      try {
-        return [parseEvent(raw)];
-      } catch (error) {
-        const { replica = "unknown", seq = 0 } = (raw ?? {}) as Partial<LedgerEvent>;
-        rejected.push({ replica: String(replica), seq: Number(seq), reason: error instanceof Error ? error.message : String(error) });
-        return [];
+  const incoming: LedgerEvent[] = [];
+  const unreadable: LedgerRejection[] = [];
+  for (const raw of page.events) {
+    try {
+      const event = parseEvent(raw);
+      if (event.body.kind === "erasure" && options.erasures === false) {
+        unreadable.push({ replica: event.replica, seq: event.seq, reason: "This client may not erase history" });
+      } else {
+        incoming.push(event);
       }
-    });
-    const erased = new Set<string>();
-    const newErasures = incoming.filter((event) => event.body.kind === "erasure" && event.seq > (vector[event.replica] ?? 0));
-    const filter = await erasureFilterWith(ledger, newErasures);
+    } catch (error) {
+      const { replica, seq } = (raw ?? {}) as Partial<LedgerEvent>;
+      unreadable.push({ replica: String(replica), seq: Number(seq) || 0, reason: error instanceof Error ? error.message : String(error) });
+    }
+  }
+  const items = itemsByReplica(incoming, mergeRanges(page.withheld.map(parseWithheldRange)));
+  const result = await ledger.transact(() => applyItems(ledger, page, items, unreadable, options.replicas));
+  await ledger.transact(() => ledger.scrubIfMarked());
+  return result;
+}
 
-    for (const [replica, items] of itemsByReplica(incoming, page.withheld.map(parseWithheldRange))) {
-      if (options.replicas && !options.replicas.includes(replica)) {
-        rejected.push({ replica, seq: items[0]?.first ?? 0, reason: "This client may not write for that replica" });
-        continue;
+async function applyItems(
+  ledger: Ledger,
+  page: LedgerSyncPage,
+  itemsOf: ReadonlyMap<string, readonly LogItem[]>,
+  unreadable: readonly LedgerRejection[],
+  allowed: readonly string[] | undefined,
+): Promise<LedgerApplyResult> {
+  const { store } = ledger;
+  const accepted: LedgerEvent[] = [];
+  const ranges: LedgerWithheldRange[] = [];
+  const removed = new Map<string, LedgerEvent>();
+  const gaps: LedgerGap[] = [];
+  const divergences: LedgerDivergence[] = [];
+  const rejected = [...unreadable];
+  let duplicates = 0;
+  let skewed = 0;
+
+  const heads = await store.heads();
+  for (const [replica, items] of itemsOf) {
+    if (allowed && !allowed.includes(replica)) {
+      rejected.push({ replica, seq: items[0]?.first ?? 0, reason: "This client may not write for that replica" });
+      continue;
+    }
+    const start = heads[replica]?.seq ?? 0;
+    const blocked = Math.min(...unreadable.filter((item) => item.replica === replica).map((item) => item.seq));
+    let next = start + 1;
+    let previous = heads[replica]?.hash;
+    for (const item of items) {
+      if (item.first >= blocked) break;
+      if (item.first > next) {
+        gaps.push({ replica, expected: next, received: item.first });
+        break;
       }
-      const start = vector[replica] ?? 0;
-      let next = start + 1;
-      let previous = start > 0 ? (await store.event(replica, start))?.hash : undefined;
-      const blocked = Math.min(...rejected.filter((item) => item.replica === replica).map((item) => item.seq));
-      for (const item of items) {
-        if (item.first >= blocked) break;
-        if ("range" in item) {
-          const { range } = item;
-          if (range.reason === "erased" && range.first < next) {
-            for (const event of await store.events(replica, range.first - 1, range.last - range.first + 1)) {
-              if (event.seq <= Math.min(range.last, start)) removed.set(eventId(event), event);
+      if ("range" in item) {
+        const { range } = item;
+        const overlap = Math.min(range.last, start);
+        if (overlap >= range.first) {
+          if ((await store.hashAt(replica, overlap)) !== rangeHash(range, overlap)) {
+            divergences.push({ replica, seq: overlap });
+            break;
+          }
+          if (range.reason === "erased") {
+            for (const event of await store.events(replica, range.first - 1, overlap - range.first + 1)) {
+              if (event.seq <= overlap) removed.set(eventId(event), event);
             }
           }
-          if (range.last < next) continue;
-          if (range.first > next) {
-            gaps.push({ replica, expected: next, received: range.first });
-            break;
-          }
-          withhold.push({ ...range, first: next });
-          next = range.last + 1;
-          previous = undefined;
-          continue;
         }
-        const { event } = item;
-        if (event.seq < next) {
-          const known = await store.event(replica, event.seq);
-          if (known && known.hash !== event.hash) {
-            divergences.push({ replica, seq: event.seq });
-            break;
-          }
-          duplicates += 1;
-          continue;
-        }
-        if (event.seq > next) {
-          gaps.push({ replica, expected: next, received: event.seq });
-          break;
-        }
-        if (previous && event.prev && previous !== event.prev) {
-          divergences.push({ replica, seq: next - 1 });
-          break;
-        }
-        previous = event.hash;
-        if (!ledger.observe(event)) skewed += 1;
-        if (filter.matches(event)) {
-          withhold.push({ replica, first: next, last: next, reason: "erased" });
-          if (event.body.kind === "receipt" || event.body.kind === "knowledge") erased.add(event.body.record);
-        } else {
-          accepted.push(event);
-        }
-        next += 1;
+        if (range.last < next) continue;
+        ranges.push(sliceRange(range, next, range.last));
+        previous = rangeHash(range, range.last);
+        next = range.last + 1;
+        continue;
       }
-      vector[replica] = next - 1;
+      const { event } = item;
+      if (event.seq < next) {
+        if ((await store.hashAt(replica, event.seq)) !== shortHash(event.hash)) {
+          divergences.push({ replica, seq: event.seq });
+          break;
+        }
+        duplicates += 1;
+        continue;
+      }
+      if (event.prev !== previous) {
+        divergences.push({ replica, seq: next - 1 });
+        break;
+      }
+      if (!ledger.observe(event)) skewed += 1;
+      accepted.push(event);
+      previous = shortHash(event.hash);
+      next += 1;
     }
+  }
 
-    if (newErasures.some((event) => accepted.includes(event))) {
-      const stored = await ledger.collect(filter);
-      for (const event of stored.events) removed.set(eventId(event), event);
-      for (const id of stored.records) erased.add(id);
-    }
-    // Once one revision of a record is erased, its other revisions go too.
-    const kept: LedgerEvent[] = [];
-    for (const id of erased) for (const event of await store.about(id)) removed.set(eventId(event), event);
-    for (const event of accepted) {
-      const { body } = event;
-      const subject = body.kind === "receipt" || body.kind === "knowledge" || body.kind === "number" ? body.record : body.kind === "assessment" ? body.assessment.target : "";
-      if (erased.has(subject)) withhold.push({ replica: event.replica, first: event.seq, last: event.seq, reason: "erased" });
-      else kept.push(event);
-    }
-    withhold.push(...[...removed.values()].map(({ replica, seq }) => ({ replica, first: seq, last: seq, reason: "erased" as const })));
+  const erased = await erasedEvents(ledger, accepted, ranges, removed);
+  const kept = accepted.filter((event) => !erased.has(eventId(event)));
+  for (const [id, event] of erased) if (!accepted.includes(event)) removed.set(id, event);
+  const withhold = [...ranges, ...withholdEvents([...erased.values(), ...removed.values()], "erased")];
+  if (kept.length + withhold.length > 0) {
+    const wanted = new Set(kept.flatMap((event) => eventBlobs(event.body)));
+    await ledger.putEvents(
+      {
+        events: kept,
+        withhold,
+        blobs: clockedBlobs(readBlobs(page, wanted), kept),
+        meta: { ...(await ledger.numberCounters(kept)), clock: ledger.clockText },
+      },
+      [...removed.values()],
+    );
+  }
+  return {
+    applied: kept.length,
+    duplicates,
+    withheld: withhold.reduce((sum, range) => sum + range.last - range.first + 1, 0),
+    gaps,
+    divergences,
+    rejected,
+    skewed,
+    heads: await store.heads(),
+  };
+}
 
-    if (kept.length > 0 || withhold.length > 0) {
-      const wanted = new Set(kept.flatMap((event) => eventBlobs(event.body)));
-      const newlyErased = [...erased].filter((id) => !ledger.erasures.records.has(id));
-      if (newlyErased.length > 0) for (const id of newlyErased) filter.records.add(id);
-      await ledger.commitBatch(
-        {
-          expect: await expected(ledger, vector),
-          events: kept,
-          withhold,
-          blobs: clockedBlobs(readBlobs(page, wanted), kept),
-          meta: {
-            clock: ledger.clockText,
-            ...(await numberCounters(ledger, kept)),
-            ...(newlyErased.length > 0 ? { "erased-records": JSON.stringify([...filter.records].sort()) } : {}),
-          },
-        },
-        [...removed.values()],
-      );
-      for (const id of newlyErased) ledger.erasures.records.add(id);
-      if (removed.size > 0) await store.compact();
-      if (ledger.numbering) await numberNewRecords(ledger, kept);
-    }
-    return {
-      applied: kept.length,
-      duplicates,
-      withheld: withhold.reduce((sum, range) => sum + range.last - range.first + 1, 0),
-      gaps,
-      divergences,
-      rejected,
-      skewed,
-      vector: await store.vector(),
-    };
-  });
+/**
+ * Every event, arriving or stored, that must lose its content: what an erasure
+ * selects, and revisions written from anything erased here or by the sender.
+ */
+async function erasedEvents(
+  ledger: Ledger,
+  accepted: readonly LedgerEvent[],
+  ranges: readonly LedgerWithheldRange[],
+  removed: ReadonlyMap<string, LedgerEvent>,
+): Promise<ReadonlyMap<string, LedgerEvent>> {
+  const { store } = ledger;
+  const erasures = accepted.flatMap((event) => (event.body.kind === "erasure" && isUnderstood(event.body) ? [event.body.erasure] : []));
+  const erased = new Map<string, LedgerEvent>();
+  let filter = ledger.erasures;
+  if (erasures.length > 0) {
+    filter = new ErasureFilter();
+    for (const event of await store.about("erasure")) if (event.body.kind === "erasure") filter.add(event.body.erasure);
+    for (const erasure of erasures) filter.add(erasure);
+    for (const event of await ledger.collect(filter)) erased.set(eventId(event), event);
+  }
+  const known = new Map<string, readonly LedgerWithheldRange[]>();
+  const wasErased = async (id: string): Promise<boolean> => {
+    const parsed = parseEventId(id);
+    if (!parsed) return false;
+    if (!known.has(parsed.replica)) known.set(parsed.replica, [...(await store.withheld(parsed.replica)), ...ranges]);
+    return withheldAt(known.get(parsed.replica) ?? [], parsed.replica, parsed.seq)?.reason === "erased";
+  };
+  for (const event of accepted) {
+    let gone = filter.matches(event);
+    for (const parent of gone ? [] : eventParents(event.body)) gone ||= await wasErased(parent);
+    if (gone) erased.set(eventId(event), event);
+  }
+  const roots = [
+    ...erased.keys(),
+    ...removed.keys(),
+    ...ranges.flatMap((range) =>
+      range.reason === "erased" ? Array.from({ length: range.last - range.first + 1 }, (_, index) => `${range.replica}:${range.first + index}`) : [],
+    ),
+  ];
+  for (const [id, event] of await erasedDescendants(store, roots, accepted)) erased.set(id, event);
+  return erased;
 }
 
 function checkPage(ledger: Ledger, page: LedgerSyncPage, options: ApplyPageOptions): void {
@@ -291,18 +355,13 @@ function checkPage(ledger: Ledger, page: LedgerSyncPage, options: ApplyPageOptio
   if (![page.events, page.withheld, page.blobs].every(Array.isArray)) {
     throw new LedgerError("invalid-argument", "Malformed Ledger sync page");
   }
-  if (page.events.length > maxPageEvents || page.withheld.length > 20_000 || page.blobs.length > 20_000) {
+  if (page.events.length > maxPageEvents || page.withheld.length > maxPageRanges || page.blobs.length > maxPageRanges) {
     throw new LedgerError("resource-limit-exceeded", `A Ledger sync page may hold at most ${maxPageEvents} events`);
   }
-}
-
-async function erasureFilterWith(ledger: Ledger, events: readonly LedgerEvent[]): Promise<ErasureFilter> {
-  const filter = new ErasureFilter();
-  for (const event of [...(await ledger.store.about("erasure")), ...events]) {
-    if (event.body.kind === "erasure") filter.add(event.body.erasure);
+  const accounted = page.withheld.reduce((sum, range) => sum + String(range?.hashes ?? "").length / shortHashLength, 0);
+  if (accounted > maxPageRanges * 10 || accounted > maxPageRanges * maxRangeEvents) {
+    throw new LedgerError("resource-limit-exceeded", "A Ledger sync page accounts for too many removed events");
   }
-  for (const id of ledger.erasures.records) filter.records.add(id);
-  return filter;
 }
 
 function itemsByReplica(events: readonly LedgerEvent[], ranges: readonly LedgerWithheldRange[]): ReadonlyMap<string, readonly LogItem[]> {
@@ -318,12 +377,6 @@ function itemsByReplica(events: readonly LedgerEvent[], ranges: readonly LedgerW
   return new Map([...groups].sort(([left], [right]) => (left < right ? -1 : 1)));
 }
 
-/** The stored heads this batch was computed against. */
-async function expected(ledger: Ledger, vector: LedgerVector): Promise<LedgerVector> {
-  const stored = await ledger.store.vector();
-  return Object.fromEntries(Object.keys(vector).map((replica) => [replica, stored[replica] ?? 0]));
-}
-
 function readBlobs(page: LedgerSyncPage, wanted: ReadonlySet<string>): ReadonlyMap<string, Uint8Array> {
   const blobs = new Map<string, Uint8Array>();
   for (const { hash, data } of page.blobs) {
@@ -334,42 +387,29 @@ function readBlobs(page: LedgerSyncPage, wanted: ReadonlySet<string>): ReadonlyM
   return blobs;
 }
 
-/** Keep local numbering ahead of numbers assigned elsewhere. */
-async function numberCounters(ledger: Ledger, events: readonly LedgerEvent[]): Promise<Record<string, string>> {
-  const counters: Record<string, string> = {};
-  for (const event of events) {
-    if (event.body.kind !== "number") continue;
-    const key = `last-number:${event.body.record.startsWith("rcp_") ? "receipt" : "knowledge"}`;
-    const current = Number(counters[key] ?? (await ledger.store.meta(key)) ?? 0);
-    if (event.body.number > current) counters[key] = String(event.body.number);
-  }
-  return counters;
+/** A short text form of a position that a client can store and send back. */
+export function encodeCheckpoint(heads: LedgerHeads): string {
+  return Buffer.from(canonicalJson(heads)).toString("base64url");
 }
 
-async function numberNewRecords(ledger: Ledger, events: readonly LedgerEvent[]): Promise<void> {
-  const bodies: { readonly body: LedgerEvent["body"] }[] = [];
-  const counters = await ledger.assignNumbers(events.map((event) => event.body), (input) => bodies.push(input));
-  if (bodies.length === 0) return;
-  await ledger.write(bodies);
-  await ledger.store.commit({ meta: counters });
-}
-
-/** A short text form of a vector that a client can store and send back. */
-export function encodeCheckpoint(vector: LedgerVector): string {
-  return Buffer.from(canonicalJson(vector)).toString("base64url");
-}
-
-export function decodeCheckpoint(checkpoint: string): LedgerVector {
+export function decodeCheckpoint(checkpoint: string): LedgerHeads {
   try {
-    const value = JSON.parse(Buffer.from(checkpoint, "base64url").toString("utf8")) as unknown;
-    const valid =
-      value !== null &&
-      typeof value === "object" &&
-      !Array.isArray(value) &&
-      Object.entries(value).every(([replica, seq]) => /^rep_[0-9a-z]{26}$/.test(replica) && Number.isSafeInteger(seq) && (seq as number) >= 0);
-    if (valid) return value as LedgerVector;
+    return parseHeads(JSON.parse(Buffer.from(checkpoint, "base64url").toString("utf8")));
   } catch {
-    // Reported below.
+    throw new LedgerError("invalid-argument", "Invalid Ledger checkpoint");
   }
-  throw new LedgerError("invalid-argument", "Invalid Ledger checkpoint");
+}
+
+/** Check heads that came from elsewhere. */
+export function parseHeads(value: unknown): LedgerHeads {
+  const valid =
+    value !== null &&
+    typeof value === "object" &&
+    !Array.isArray(value) &&
+    Object.entries(value).every(([replica, head]) => {
+      const { seq, hash } = (head ?? {}) as Partial<LedgerHead>;
+      return /^rep_[0-9a-z]{26}$/.test(replica) && Number.isSafeInteger(seq) && (seq as number) >= 0 && typeof hash === "string" && hash.length <= 64;
+    });
+  if (!valid) throw new LedgerError("invalid-argument", "Invalid Ledger heads");
+  return value as LedgerHeads;
 }

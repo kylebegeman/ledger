@@ -1,6 +1,8 @@
 import { clockAt, compareText } from "./identity.js";
 import type { Ledger } from "./ledger.js";
-import type { LedgerEvent, LedgerVector, LedgerWithheldRange } from "./model.js";
+import type { LedgerEvent, LedgerVector } from "./model.js";
+import { isUnderstood } from "./schema.js";
+import { withholdEvents } from "./store.js";
 
 /** How long detail is kept. Receipts, knowledge, and judgments never expire. */
 export interface LedgerRetention {
@@ -13,7 +15,7 @@ export interface LedgerRetention {
 }
 
 export interface MaintainOptions extends LedgerRetention {
-  /** What the host has confirmed. Unsent history from this replica is never removed. */
+  /** What the host holds, from the last sync. History it does not have is never removed. */
   readonly acknowledged?: LedgerVector;
 }
 
@@ -30,7 +32,7 @@ const day = 86_400_000;
 const pageSize = 500;
 
 export async function maintainLedger(ledger: Ledger, options: MaintainOptions): Promise<LedgerMaintenanceReport> {
-  return ledger.exclusive(async () => {
+  return ledger.transact(async () => {
     const { store } = ledger;
     const now = ledger.now();
     const bytesBefore = (await store.stats()).bytes;
@@ -44,7 +46,7 @@ export async function maintainLedger(ledger: Ledger, options: MaintainOptions): 
     if (options.detailDays !== undefined) {
       const cutoff = clockAt(now - options.detailDays * day);
       const old = (await removable()).filter((blob) => blob.clock < cutoff);
-      if (old.length > 0) await store.commit({ dropBlobs: old.map((blob) => blob.hash) });
+      if (old.length > 0) await ledger.commit({ dropBlobs: old.map((blob) => blob.hash) });
       droppedDetail += old.length;
     }
     if (options.activityDays !== undefined) {
@@ -61,7 +63,7 @@ export async function maintainLedger(ledger: Ledger, options: MaintainOptions): 
         drop.push(blob.hash);
         excess -= blob.bytes;
       }
-      if (drop.length > 0) await store.commit({ dropBlobs: drop });
+      if (drop.length > 0) await ledger.commit({ dropBlobs: drop });
       droppedDetail += drop.length;
       ({ bytes } = await store.stats());
       while (bytes > options.maxBytes) {
@@ -83,11 +85,11 @@ export async function maintainLedger(ledger: Ledger, options: MaintainOptions): 
   });
 }
 
-/** Clock of the first event the host has not confirmed. */
+/** Clock of the first event the host does not have. */
 async function unsentFrom(ledger: Ledger, acknowledged: LedgerVector | undefined): Promise<string | undefined> {
   if (!acknowledged) return undefined;
   const clocks: string[] = [];
-  for (const replica of await ledger.ownedReplicas()) {
+  for (const replica of Object.keys(await ledger.store.heads())) {
     const [event] = await ledger.store.events(replica, acknowledged[replica] ?? 0, 1);
     if (event) clocks.push(event.clock);
   }
@@ -97,10 +99,9 @@ async function unsentFrom(ledger: Ledger, acknowledged: LedgerVector | undefined
 /** Remove the oldest activity before a clock. Gaps stay, because they explain what is missing. */
 async function expireActivity(ledger: Ledger, before: string, acknowledged: LedgerVector | undefined, limit: number): Promise<number> {
   const { store } = ledger;
-  const owned = new Set(await ledger.ownedReplicas());
   const candidates: LedgerEvent[] = [];
-  for (const [replica, head] of Object.entries(await store.vector())) {
-    const last = acknowledged && owned.has(replica) ? (acknowledged[replica] ?? 0) : head;
+  for (const [replica, head] of Object.entries(await store.heads())) {
+    const last = Math.min(head.seq, acknowledged ? (acknowledged[replica] ?? 0) : head.seq);
     let found = 0;
     for (let after = 0; after < last && found < limit; ) {
       const events = await store.events(replica, after, pageSize);
@@ -108,7 +109,7 @@ async function expireActivity(ledger: Ledger, before: string, acknowledged: Ledg
       if (!tail) break;
       for (const event of events) {
         if (event.seq > last || event.clock >= before || found >= limit) continue;
-        if (event.body.kind !== "activity" || event.body.activity.type === "gap") continue;
+        if (event.body.kind !== "activity" || !isUnderstood(event.body) || event.body.activity.type === "gap") continue;
         candidates.push(event);
         found += 1;
       }
@@ -119,8 +120,7 @@ async function expireActivity(ledger: Ledger, before: string, acknowledged: Ledg
   const expired = candidates.sort((left, right) => compareText(left.clock, right.clock)).slice(0, limit === Infinity ? undefined : limit);
   for (let index = 0; index < expired.length; index += pageSize) {
     const events = expired.slice(index, index + pageSize);
-    const withhold: LedgerWithheldRange[] = events.map(({ replica, seq }) => ({ replica, first: seq, last: seq, reason: "expired" }));
-    await ledger.commitBatch({ events: [], withhold }, events);
+    await ledger.putEvents({ events: [], withhold: withholdEvents(events, "expired") }, events);
   }
   return expired.length;
 }

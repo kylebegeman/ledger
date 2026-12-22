@@ -2,6 +2,7 @@ import { stat } from "node:fs/promises";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { eventBlobs, mergeRanges } from "../../src/embedded/store.js";
+import { shortHashLength } from "../../src/embedded/model.js";
 import { eachEvent } from "../../src/embedded/indexing.js";
 import { maintainLedger } from "../../src/embedded/retention.js";
 import {
@@ -104,12 +105,15 @@ describe.each(storeKinds)("embedded Ledger on the %s store", (kind) => {
     expect((await ledger.records()).items.map((record) => record.id)).toEqual([theirs.id]);
     expect((await ledger.activity()).items.map((item) => item.activity.origin.thread)).toEqual(["thread-2"]);
     expect((await ledger.store.blobs()).length).toBe(1);
-    // Its edit, both revisions of the receipt, and the receipt's number.
-    expect(await ledger.status()).toMatchObject({ withheld: { erased: 4, expired: 0 } });
+    // Its edit and both revisions of the receipt. The number alone says nothing.
+    expect(await ledger.status()).toMatchObject({ withheld: { erased: 3, expired: 0 } });
 
     expect(await ledger.append([{ activity: edit(["src/c.ts"]) }])).toEqual([undefined]);
-    await expect(ledger.addReceipt(receipt("Again"))).rejects.toMatchObject({ code: "record-not-found" });
-    await expect(ledger.addReceipt(receipt("Same id", { origin: other }), { id: mine.id })).rejects.toMatchObject({ code: "record-not-found" });
+    await expect(ledger.addReceipt(receipt("Again"))).rejects.toMatchObject({ code: "history-erased" });
+    await expect(ledger.revise(theirs.id, { title: "Late" }, { origin: agent })).rejects.toMatchObject({ code: "history-erased" });
+    await expect(ledger.assess(theirs.id, { status: "disputed", reason: "Late", origin: agent })).rejects.toMatchObject({ code: "history-erased" });
+    await ledger.erase({ records: [theirs.id], reason: "Requested" });
+    await expect(ledger.addReceipt(receipt("Same id", { origin: other }), { id: theirs.id })).rejects.toMatchObject({ code: "history-erased" });
   });
 
   it("expires old detail and activity but never records or unsent history", async () => {
@@ -151,7 +155,7 @@ describe.each(storeKinds)("embedded Ledger on the %s store", (kind) => {
     const before = await visible(ledger);
     const [event] = await store.events(ledger.replica, 0, 1);
     await expect(
-      store.commit({ expect: { [ledger.replica]: 7 }, events: [{ ...event!, seq: 8 }], meta: { note: "no" } }),
+      store.commit({ generation: (await store.generation()) - 1, events: [{ ...event!, seq: 8 }], meta: { note: "no" } }),
     ).rejects.toMatchObject({ code: "store-conflict" });
     expect(await store.meta("note")).toBeUndefined();
     expect(await visible(ledger)).toEqual(before);
@@ -243,7 +247,10 @@ describe("the file store", () => {
 
 describe("withheld ranges", () => {
   const replica = "rep_00000000000000000000000000";
-  const range = (first: number, last: number, reason: "erased" | "expired") => ({ replica, first, last, reason });
+  const hash = (seq: number): string => String(seq).padStart(shortHashLength, "0");
+  const range = (first: number, last: number, reason: "erased" | "expired") => ({
+    replica, first, last, reason, hashes: Array.from({ length: last - first + 1 }, (_, index) => hash(first + index)).join(""),
+  });
 
   it("never overlap, and an erasure wins", () => {
     expect(mergeRanges([range(1, 20, "expired"), range(5, 10, "erased"), range(7, 8, "erased"), range(21, 21, "expired")])).toEqual([
@@ -251,5 +258,11 @@ describe("withheld ranges", () => {
       range(5, 10, "erased"),
       range(11, 21, "expired"),
     ]);
+  });
+
+  it("split into bounded rows that keep every event's hash", () => {
+    const rows = mergeRanges(Array.from({ length: 2_500 }, (_, index) => range(index + 1, index + 1, "expired")));
+    expect(rows.map((row) => [row.first, row.last])).toEqual([[1, 1_000], [1_001, 2_000], [2_001, 2_500]]);
+    expect(rows.map((row) => row.hashes).join("")).toBe(range(1, 2_500, "expired").hashes);
   });
 });

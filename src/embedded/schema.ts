@@ -8,15 +8,25 @@ import {
   ledgerReceiptOutcomes,
   ledgerRelationTypes,
   ledgerTruthStatuses,
+  shortHashLength,
   type LedgerEvent,
   type LedgerEventBody,
   type LedgerWithheldRange,
 } from "./model.js";
 
+/** Most concurrent revisions one revision can merge. */
+export const maxParents = 64;
+/** Most earlier judgments one judgment can answer. */
+export const maxAnswers = 200;
+/** Highest record number anyone may hand out. */
+export const maxRecordNumber = 1_000_000_000;
+
 /** Largest canonical event Ledger writes or accepts. */
 export const maxEventBytes = 256 * 1024;
 /** Largest stored patch or output, before compression. */
-export const maxBlobBytes = 512 * 1024;
+export const maxBlobBytes = 256 * 1024;
+/** Most patch and output bytes one event may bring, so every event fits in a sync page. */
+export const maxEventBlobBytes = 512 * 1024;
 
 const shortText = z.string().max(2_000);
 const longText = z.string().max(20_000);
@@ -74,6 +84,7 @@ const activity = z.looseObject({
     }),
     5_000,
   ).optional(),
+  moreFiles: count.optional(),
   command: z
     .looseObject({
       text: longText,
@@ -163,12 +174,14 @@ const knowledgeFields = z.looseObject({
   alternatives: list(alternative, 200).optional(),
 });
 
-const parents = list(z.string().regex(/^rep_[0-9a-z]{26}:[1-9]\d{0,15}$/), 64);
+const eventRef = z.string().regex(/^rep_[0-9a-z]{26}:[1-9]\d{0,15}$/);
+const parents = list(eventRef, maxParents);
+const answers = list(eventRef, maxAnswers).optional();
 
 const eventBody = z.discriminatedUnion("kind", [
   z.looseObject({ kind: z.literal("activity"), activity }),
-  z.looseObject({ kind: z.literal("receipt"), record: recordText, parents, fields: receiptFields, by: origin.optional() }),
-  z.looseObject({ kind: z.literal("knowledge"), record: recordText, parents, fields: knowledgeFields, by: origin.optional() }),
+  z.looseObject({ kind: z.literal("receipt"), record: recordText, parents, fields: receiptFields, by: origin.optional(), answers }),
+  z.looseObject({ kind: z.literal("knowledge"), record: recordText, parents, fields: knowledgeFields, by: origin.optional(), answers }),
   z.looseObject({
     kind: z.literal("assessment"),
     assessment: z.looseObject({
@@ -177,20 +190,21 @@ const eventBody = z.discriminatedUnion("kind", [
       reason: longText.min(1),
       origin,
       evidence: list(
-        z.looseObject({ activity: idText, summary: shortText, outcome, at: timeText }),
+        z.looseObject({ activity: idText, type: idText, outcome, at: timeText }),
         200,
       ).optional(),
       scope: list(longText, 200).optional(),
+      answers,
     }),
   }),
-  z.looseObject({ kind: z.literal("number"), record: recordText, number: z.number().int().positive() }),
+  z.looseObject({ kind: z.literal("number"), record: recordText, number: z.number().int().positive().max(maxRecordNumber) }),
   z.looseObject({
     kind: z.literal("erasure"),
     erasure: z.looseObject({
       records: list(recordText).optional(),
       threads: list(idText).optional(),
       sessions: list(idText).optional(),
-      paths: list(pathText).optional(),
+      activityPaths: list(pathText.max(500), 200).optional(),
       reason: longText.min(1),
     }),
   }),
@@ -202,16 +216,22 @@ const eventEnvelope = z.strictObject({
   seq: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
   clock: z.string(),
   at: timeText,
-  body: eventBody,
-  prev: hashText.optional(),
+  // Checked separately: a kind this version does not know is still stored and passed on.
+  body: z.looseObject({ kind: z.string().min(1).max(40) }),
+  salt: z.string().regex(/^[0-9a-f]{32}$/),
+  prev: z.string().regex(/^[0-9a-f]{12}$/).optional(),
   hash: hashText,
 });
+
+/** Longest range a page or store row holds. Longer ones are split. */
+export const maxRangeEvents = 1_000;
 
 const withheldRange = z.strictObject({
   replica: replicaText,
   first: z.number().int().positive(),
   last: z.number().int().positive(),
   reason: z.enum(["erased", "expired"]),
+  hashes: z.string().max(maxRangeEvents * shortHashLength).regex(/^[0-9a-f]*$/),
 });
 
 /** Check a body this replica is about to write. */
@@ -223,7 +243,19 @@ export function parseEventBody(body: unknown): LedgerEventBody {
   return result.data as unknown as LedgerEventBody;
 }
 
-/** Check an event from another replica: its shape, its clock, its size, and its hash. */
+const understood = new WeakMap<object, boolean>();
+
+/**
+ * Whether this version knows how to read a body. One written by a newer Ledger
+ * is kept, synced, and erased like any other, and read after an upgrade.
+ */
+export function isUnderstood(body: LedgerEventBody): boolean {
+  let known = understood.get(body);
+  if (known === undefined) understood.set(body, (known = eventBody.safeParse(body).success));
+  return known;
+}
+
+/** Check an event from another replica: its envelope, its clock, its size, and its hash. */
 export function parseEvent(input: unknown): LedgerEvent {
   const result = eventEnvelope.safeParse(input);
   if (!result.success) {
@@ -232,6 +264,9 @@ export function parseEvent(input: unknown): LedgerEvent {
   const event = result.data as unknown as LedgerEvent;
   if (parseClock(event.clock)?.replica !== event.replica) {
     throw new LedgerError("invalid-argument", "Invalid Ledger event: its clock belongs to another replica");
+  }
+  if ((event.prev === undefined) !== (event.seq === 1)) {
+    throw new LedgerError("invalid-argument", "Invalid Ledger event: it does not name the event before it");
   }
   if (Buffer.byteLength(JSON.stringify(event)) > maxEventBytes * 2) {
     throw new LedgerError("resource-limit-exceeded", `Ledger event exceeds ${maxEventBytes * 2} bytes`);
@@ -244,7 +279,7 @@ export function parseEvent(input: unknown): LedgerEvent {
 
 export function parseWithheldRange(input: unknown): LedgerWithheldRange {
   const result = withheldRange.safeParse(input);
-  if (!result.success || result.data.last < result.data.first) {
+  if (!result.success || result.data.hashes.length !== (result.data.last - result.data.first + 1) * shortHashLength) {
     throw new LedgerError("invalid-argument", "Invalid Ledger withheld range");
   }
   return result.data;

@@ -1,6 +1,7 @@
 import type { Ledger } from "./ledger.js";
 import type { LedgerActivity, LedgerCommandOutcome, LedgerFileChange, LedgerOrigin } from "./model.js";
 import { classifyCommand, classifyPath, commandActivityType, filterFiles, type LedgerCapturePolicy } from "./policy.js";
+import { redactSecrets } from "./redact.js";
 import { clip } from "./text.js";
 
 export interface LedgerRecorderOptions {
@@ -58,11 +59,12 @@ export class LedgerRecorder {
   }
 
   async edit(input: EditInput): Promise<string | undefined> {
-    const files = filterFiles(input.files, this.options.policy).map((file) => withSymbols(file, input.patches?.[file.path]));
-    if (files.length === 0) return undefined;
+    const all = filterFiles(input.files, this.options.policy).map((file) => withSymbols(file, input.patches?.[file.path]));
+    if (all.length === 0) return undefined;
+    const { files, moreFiles } = capFiles(all);
     const [id] = await this.ledger.append([
       {
-        activity: this.activity({ type: "edit", summary: input.summary ? clip(input.summary, 1_000) : describeFiles(files), basis: "observed", files, ...keyed(input.key) }),
+        activity: this.activity({ type: "edit", summary: input.summary ? clip(input.summary, 1_000) : describeFiles(all), basis: "observed", files, ...moreFiles, ...keyed(input.key) }),
         at: input.at,
         ...(this.options.policy?.patches === false || !input.patches ? {} : { patches: input.patches }),
       },
@@ -92,8 +94,8 @@ export class LedgerRecorder {
           ...keyed(input.key),
         }),
         at: input.at,
-        // The end of a failure's output usually says what failed.
-        ...(keepOutput ? { output: keepOutput.slice(-maxOutput) } : {}),
+        // The end of a failure's output usually says what failed. Cutting first could hide the start of a secret.
+        ...(keepOutput ? { output: redactSecrets(keepOutput.slice(-maxOutput * 8)).slice(-maxOutput) } : {}),
       },
     ]);
     return id;
@@ -114,7 +116,7 @@ export class LedgerRecorder {
             ...(commit.parents ? { parents: commit.parents } : {}),
             ...(commit.reverts?.length ? { reverts: commit.reverts } : {}),
           },
-          ...(commit.files ? { files: filterFiles(commit.files, this.options.policy).slice(0, 5_000) } : {}),
+          ...(commit.files ? spreadFiles(filterFiles(commit.files, this.options.policy)) : {}),
         }),
         at: commit.at,
       })),
@@ -157,6 +159,26 @@ export class LedgerRecorder {
   private activity(activity: Omit<LedgerActivity, "origin">): LedgerActivity {
     return { ...activity, origin: this.options.origin };
   }
+}
+
+const maxFiles = 1_000;
+const maxFileBytes = 120_000;
+
+/** A change can touch more files than one event can hold. Keep the first ones and count the rest. */
+function capFiles(files: readonly LedgerFileChange[]): { readonly files: readonly LedgerFileChange[]; readonly moreFiles: { readonly moreFiles?: number } } {
+  let bytes = 0;
+  let kept = 0;
+  for (const file of files) {
+    bytes += Buffer.byteLength(JSON.stringify(file)) + 1;
+    if (kept >= maxFiles || bytes > maxFileBytes) break;
+    kept += 1;
+  }
+  return { files: files.slice(0, kept), moreFiles: kept < files.length ? { moreFiles: files.length - kept } : {} };
+}
+
+function spreadFiles(all: readonly LedgerFileChange[]): Pick<LedgerActivity, "files" | "moreFiles"> {
+  const { files, moreFiles } = capFiles(all);
+  return { files, ...moreFiles };
 }
 
 function keyed(key: string | undefined): { readonly key?: string } {

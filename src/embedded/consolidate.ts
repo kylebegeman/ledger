@@ -49,37 +49,44 @@ export async function consolidateSession(ledger: Ledger, options: ConsolidateOpt
   for (const [index, unit] of units.entries()) {
     const current = assigned[index];
     const observed = await observedFields(ledger, unit, activity, options);
+    const oldest = activity[0]?.at ?? "";
     if (!current) {
       const id = stableId("rcp", unit.commit ? ["commit", unit.key] : ["session", options.session, unit.key, unit.edits[0]?.id ?? ""]);
       const known = (await ledger.record(id)) as LedgerReceipt | undefined;
       const { title, ...rest } = observed;
-      receipts.push(known ? await refresh(ledger, known, observed) : await ledger.addReceipt({ ...rest, title, draftTitle: true }, { id, at: observed.completedAt }));
+      receipts.push(known ? await refresh(ledger, known, observed, oldest) : await ledger.addReceipt({ ...rest, title, draftTitle: true }, { id, at: observed.completedAt }));
       continue;
     }
-    receipts.push(await refresh(ledger, current, observed));
+    receipts.push(await refresh(ledger, current, observed, oldest));
   }
   return receipts;
 }
 
-async function refresh(ledger: Ledger, receipt: LedgerReceipt, observed: LedgerReceiptFields): Promise<LedgerReceipt> {
+async function refresh(ledger: Ledger, receipt: LedgerReceipt, observed: LedgerReceiptFields, oldest: string): Promise<LedgerReceipt> {
   // Someone has to settle concurrent edits first; the next run picks the changes up.
   if (receipt.conflicts.length > 0) return receipt;
   const { fields } = receipt;
+  // Some of the activity behind this receipt has expired, so what is left tells less than the receipt does.
+  const partial = fields.startedAt !== undefined && fields.startedAt < oldest;
+  if (partial && (observed.completedAt ?? "") <= (fields.completedAt ?? "")) return receipt;
   const authored = (items: readonly LedgerStatement[] | undefined): readonly LedgerStatement[] => (items ?? []).filter((item) => item.basis !== "observed");
   const relations = new Map([...(fields.relations ?? []), ...(observed.relations ?? [])].map((relation) => [`${relation.type}:${relation.target}`, relation]));
   const order: readonly LedgerReceiptOutcome[] = ["attempted", "completed", "landed"];
   const advanced = order.indexOf(observed.outcome) > order.indexOf(fields.outcome);
   const patch: Partial<LedgerReceiptFields> = {
-    files: observed.files,
+    files: partial ? union(fields.files, observed.files) : observed.files,
     symbols: union(fields.symbols, observed.symbols),
     areas: union(fields.areas, observed.areas),
-    summary: [...authored(fields.summary), ...(observed.summary ?? [])],
-    verification: [...(fields.verification ?? []).filter((item) => !item.activity), ...(observed.verification ?? [])],
+    summary: [...(partial ? (fields.summary ?? []) : authored(fields.summary)), ...(observed.summary ?? [])],
+    verification:
+      partial && !observed.verification
+        ? fields.verification
+        : [...(fields.verification ?? []).filter((item) => !item.activity), ...(observed.verification ?? [])],
     commits: union(fields.commits, observed.commits),
     pullRequests: union(fields.pullRequests, observed.pullRequests),
     relations: [...relations.values()],
     activity: observed.activity,
-    startedAt: observed.startedAt,
+    startedAt: partial ? fields.startedAt : observed.startedAt,
     completedAt: observed.completedAt,
     ...(fields.request ? {} : { request: observed.request }),
     // Work can move forward here. Only a person or agent can say it was abandoned.
