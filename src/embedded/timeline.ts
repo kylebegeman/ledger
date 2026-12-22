@@ -109,7 +109,7 @@ export class Timeline {
     }
     if (files.size === 0 && among) return this.busiest(edits);
     const most = (counts: ReadonlyMap<WorkUnit, number>): WorkUnit | undefined =>
-      [...counts].sort(([left, some], [right, others]) => others - some || Number(left === this.open) - Number(right === this.open) || this.order(left) - this.order(right))[0]?.[0];
+      [...counts].sort(([left, some], [right, others]) => others - some || this.order(left) - this.order(right))[0]?.[0];
     const units = new Map<WorkUnit, number>();
     for (const counts of files.values()) {
       const unit = most(counts) as WorkUnit;
@@ -118,6 +118,7 @@ export class Timeline {
     return most(units);
   }
 
+  /** What is not committed comes last. */
   private order(unit: WorkUnit): number {
     const first = unit.commits[0];
     return first ? this.at(first) : this.items.length;

@@ -401,6 +401,8 @@ async function tell(seed: number, coverage: StoryCoverage): Promise<void> {
 
   const text = JSON.stringify(await eventsOf(host));
   const holding = (await host.records({ kind: "receipt", inForce: true, limit: 500 })).items as readonly LedgerReceipt[];
+  // One that a person took a commit out of keeps what another computer put there in the meantime.
+  const isKept = ({ fields }: LedgerReceipt): boolean => !fields.authored?.includes("commits");
   for (const { word, files, said, touched } of tasks) {
     if (gone.has(word)) {
       expect([word, text.includes(word)]).toEqual([word, false]);
@@ -413,11 +415,10 @@ async function tell(seed: number, coverage: StoryCoverage): Promise<void> {
       expect([word, having.length > 0]).toEqual([word, true]);
       continue;
     }
-    // One that a person took a commit out of keeps what another computer put there in the meantime.
-    const [receipt, ...more] = having.filter(({ fields }) => !fields.authored?.includes("commits"));
+    const [receipt, ...more] = having.filter(isKept);
     expect([word, receipt !== undefined, more.length]).toEqual([word, true, 0]);
     const share = ({ fields }: LedgerReceipt): number => (fields.outcome === "abandoned" ? 0 : files.filter((file) => fields.files?.includes(file)).length);
-    const shares = holding.map(share);
+    const shares = holding.filter(isKept).map(share);
     if (shares.filter((count) => count > 0).length > 1) coverage.split += 1;
     expect([word, share(receipt!)]).toEqual([word, Math.max(...shares)]);
   }
@@ -432,11 +433,15 @@ async function tell(seed: number, coverage: StoryCoverage): Promise<void> {
 
 /** `CONSOLIDATE_SEEDS=1-2000` runs a longer search after a change to consolidation. */
 const [from = 1, to = 120] = (process.env.CONSOLIDATE_SEEDS ?? "").split("-").filter(Boolean).map(Number);
+/** Longer searches found something here once, mostly between computers whose activity expired at different times. */
+const foundBefore = process.env.CONSOLIDATE_SEEDS ? [] : [771, 1324, 31_328, 31_388, 33_616, 33_987, 34_422, 34_750];
+const storiesFoundBefore = process.env.CONSOLIDATE_SEEDS ? [] : [622, 1354, 2090, 3082, 3164, 5637, 10_583, 13_547];
+const seeds = Array.from({ length: to - from + 1 }, (_, index) => from + index);
 
 describe("consolidation on several computers", () => {
   it("settles on the same receipts and loses nothing, whatever each one saw", { timeout: 60_000 + (to - from) * 1_000 }, async () => {
     const coverage: Coverage = { commits: 0, rewritten: 0, shared: 0, expired: 0, said: 0, explained: 0, absorbed: 0, confirmed: 0, landed: 0, conflicts: 0 };
-    for (let seed = from; seed <= to; seed += 1) {
+    for (const seed of [...seeds, ...foundBefore]) {
       await simulate(seed, coverage).catch((error: unknown) => {
         throw new Error(`Seed ${seed} differs`, { cause: error });
       });
@@ -450,7 +455,7 @@ describe("consolidation on several computers", () => {
 
   it("puts every word with the work it is about, and knows what landed and what was erased", { timeout: 60_000 + (to - from) * 1_000 }, async () => {
     const coverage: StoryCoverage = { tasks: 0, split: 0, discarded: 0, landed: 0, pending: 0, detached: 0, erased: 0, kept: 0 };
-    for (let seed = from; seed <= to; seed += 1) {
+    for (const seed of [...seeds, ...storiesFoundBefore]) {
       await tell(seed, coverage).catch((error: unknown) => {
         throw new Error(`Story ${seed} differs`, { cause: error });
       });
