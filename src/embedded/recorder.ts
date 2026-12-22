@@ -1,7 +1,6 @@
 import type { Ledger } from "./ledger.js";
 import type { LedgerActivity, LedgerCommandOutcome, LedgerFileChange, LedgerOrigin } from "./model.js";
 import { classifyCommand, classifyPath, commandActivityType, filterFiles, type LedgerCapturePolicy } from "./policy.js";
-import { redactSecrets } from "./redact.js";
 import { clip } from "./text.js";
 
 export interface LedgerRecorderOptions {
@@ -55,7 +54,7 @@ export class LedgerRecorder {
   /** What someone asked for. It names the work that follows. */
   async request(text: string, options: { readonly at?: string; readonly key?: string } = {}): Promise<string | undefined> {
     if (!text.trim()) return undefined;
-    return this.record({ type: "request", summary: clip(text, 1_000), basis: "authored", ...keyed(options.key) }, options.at);
+    return this.record({ type: "request", summary: this.short(text, 1_000), basis: "authored", ...keyed(options.key) }, options.at);
   }
 
   async edit(input: EditInput): Promise<string | undefined> {
@@ -64,7 +63,7 @@ export class LedgerRecorder {
     const { files, moreFiles } = capFiles(all);
     const [id] = await this.ledger.append([
       {
-        activity: this.activity({ type: "edit", summary: input.summary ? clip(input.summary, 1_000) : describeFiles(all), basis: "observed", files, ...moreFiles, ...keyed(input.key) }),
+        activity: this.activity({ type: "edit", summary: input.summary ? this.short(input.summary, 1_000) : describeFiles(all), basis: "observed", files, ...moreFiles, ...keyed(input.key) }),
         at: input.at,
         ...(this.options.policy?.patches === false || !input.patches ? {} : { patches: input.patches }),
       },
@@ -77,16 +76,15 @@ export class LedgerRecorder {
     const kind = classifyCommand(input.text);
     if (kind === "read" && !this.options.policy?.readOnlyCommands) return undefined;
     const outcome = input.outcome ?? (input.exitCode === undefined ? "unknown" : input.exitCode === 0 ? "passed" : "failed");
-    const text = clip(input.text, maxCommandText);
     const keepOutput = outcome === "failed" && this.options.policy?.failureOutput !== false && input.output;
     const [id] = await this.ledger.append([
       {
         activity: this.activity({
           type: commandActivityType(kind),
-          summary: clip(input.text, 200),
+          summary: this.short(input.text, 200),
           basis: "observed",
           command: {
-            text,
+            text: this.short(input.text, maxCommandText),
             outcome,
             ...(input.exitCode === undefined ? {} : { exitCode: input.exitCode }),
             ...(input.durationMs === undefined ? {} : { durationMs: Math.max(0, Math.round(input.durationMs)) }),
@@ -95,7 +93,7 @@ export class LedgerRecorder {
         }),
         at: input.at,
         // The end of a failure's output usually says what failed. Cutting first could hide the start of a secret.
-        ...(keepOutput ? { output: redactSecrets(keepOutput.slice(-maxOutput * 8)).slice(-maxOutput) } : {}),
+        ...(keepOutput ? { output: this.ledger.sanitize(keepOutput.slice(-maxOutput * 8)).slice(-maxOutput) } : {}),
       },
     ]);
     return id;
@@ -107,12 +105,12 @@ export class LedgerRecorder {
       commits.map((commit) => ({
         activity: this.activity({
           type: (commit.parents?.length ?? 0) > 1 ? "merge" : "commit",
-          summary: clip(commit.subject, 1_000),
+          summary: this.short(commit.subject, 1_000),
           basis: "observed",
           key: `commit:${commit.sha}`,
           commit: {
             sha: commit.sha,
-            subject: clip(commit.subject, 1_000),
+            subject: this.short(commit.subject, 1_000),
             ...(commit.parents ? { parents: commit.parents } : {}),
             ...(commit.reverts?.length ? { reverts: commit.reverts } : {}),
           },
@@ -128,7 +126,7 @@ export class LedgerRecorder {
     return this.record(
       {
         type: "pull-request",
-        summary: clip(`${pullRequest.state === "open" ? "Opened" : pullRequest.state === "merged" ? "Merged" : "Closed"} ${pullRequest.title ?? pullRequest.url}`, 1_000),
+        summary: this.short(`${pullRequest.state === "open" ? "Opened" : pullRequest.state === "merged" ? "Merged" : "Closed"} ${pullRequest.title ?? pullRequest.url}`, 1_000),
         basis: "observed",
         key: `pull-request:${pullRequest.url}:${pullRequest.state}`,
         pullRequest,
@@ -143,17 +141,22 @@ export class LedgerRecorder {
   }
 
   async note(text: string, options: { readonly at?: string; readonly key?: string } = {}): Promise<string | undefined> {
-    return this.record({ type: "note", summary: clip(text, 2_000), basis: "authored", ...keyed(options.key) }, options.at);
+    return this.record({ type: "note", summary: this.short(text, 2_000), basis: "authored", ...keyed(options.key) }, options.at);
   }
 
   /** Say plainly that part of the history was not recorded. */
   async gap(gap: NonNullable<LedgerActivity["gap"]>, summary: string): Promise<string | undefined> {
-    return this.record({ type: "gap", summary: clip(summary, 1_000), basis: "observed", gap }, gap.to);
+    return this.record({ type: "gap", summary: this.short(summary, 1_000), basis: "observed", gap }, gap.to);
   }
 
   private async record(activity: Omit<LedgerActivity, "origin">, at?: string): Promise<string | undefined> {
     const [id] = await this.ledger.append([{ activity: this.activity(activity), at }]);
     return id;
+  }
+
+  /** Cutting first could leave the start of a secret that no longer looks like one. */
+  private short(text: string, max: number): string {
+    return clip(this.ledger.sanitize(text), max);
   }
 
   private activity(activity: Omit<LedgerActivity, "origin">): LedgerActivity {

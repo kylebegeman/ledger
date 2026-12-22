@@ -4,30 +4,16 @@ import { describe, expect, it } from "vitest";
 import { consolidateSession } from "../../src/embedded/consolidate.js";
 import { applyPage, maxPageEvents, readPage, type LedgerSyncPage } from "../../src/embedded/exchange.js";
 import { openFileStore } from "../../src/embedded/fileStore.js";
-import { createId, hashEvent, sha256 } from "../../src/embedded/identity.js";
+import { createId, hashEvent, linkAfter, sha256 } from "../../src/embedded/identity.js";
 import type { Ledger } from "../../src/embedded/ledger.js";
-import { MemoryLedgerStore } from "../../src/embedded/memoryStore.js";
-import { shortHash, type LedgerEvent, type LedgerEventBody } from "../../src/embedded/model.js";
+import { shortHash, shortHashLength, type LedgerEvent, type LedgerEventBody, type LedgerWithheldRange } from "../../src/embedded/model.js";
 import { LedgerRecorder } from "../../src/embedded/recorder.js";
 import { redactSecrets } from "../../src/embedded/redact.js";
 import { maintainLedger } from "../../src/embedded/retention.js";
+import { withholdEvents } from "../../src/embedded/store.js";
 import { createSyncHost, exportBundle, importBundle, localTransport, syncLedger } from "../../src/embedded/synchronize.js";
 import { coveragePatternMatches } from "../../src/pathPatterns.js";
-import { agent, check, edit, human, openStore, openTestLedger, receipt, sharedLedger, storeKinds, temporaryDirectory, TestTime, visible } from "./support.js";
-
-/** A second copy of a replica, as a cloned disk or a restored backup leaves it. */
-async function copyOf(ledger: Ledger, upTo = Infinity, now?: () => number): Promise<Ledger> {
-  const store = new MemoryLedgerStore();
-  const heads = await ledger.store.heads();
-  const events: LedgerEvent[] = [];
-  for (const replica of Object.keys(heads)) events.push(...(await ledger.store.events(replica, 0, 10_000)).filter((event) => event.seq <= upTo));
-  await store.commit({
-    generation: 0,
-    events,
-    meta: { ledger: ledger.id, replica: ledger.replica, "owned-replicas": JSON.stringify(ledger.ownedReplicas), numbering: ledger.numbering ? "on" : "off" },
-  });
-  return openTestLedger({ store, ...(now ? { now } : {}) });
-}
+import { agent, check, copyOf, edit, human, openStore, openTestLedger, random, receipt, sharedLedger, storeKinds, temporaryDirectory, TestTime, visible } from "./support.js";
 
 const titles = async (ledger: Ledger): Promise<readonly string[]> => (await ledger.records({ limit: 500 })).items.map((record) => record.fields.title).sort();
 const paths = async (ledger: Ledger): Promise<readonly string[]> =>
@@ -37,16 +23,18 @@ const paths = async (ledger: Ledger): Promise<readonly string[]> =>
 function forge(bodies: readonly LedgerEventBody[], options: { replica?: string; wall?: number } = {}): { page: LedgerSyncPage; replica: string } {
   const replica = options.replica ?? createId("rep");
   const events: LedgerEvent[] = [];
+  let prev: string | undefined;
   for (const [index, body] of bodies.entries()) {
-    const last = events.at(-1);
-    const envelope = {
-      v: 1 as const, replica, seq: index + 1, at: "2026-12-01T00:00:00.000Z", body, salt: "0".repeat(32),
-      clock: `${String((options.wall ?? Date.parse("2026-12-01")) + index).padStart(15, "0")}-0000-${replica}`,
-      ...(last ? { prev: shortHash(last.hash) } : {}),
+    const id = createId("evt");
+    const content = {
+      v: 1 as const, id, at: "2026-12-01T00:00:00.000Z", body, salt: "0".repeat(32),
+      clock: `${String((options.wall ?? Date.parse("2026-12-01")) + index).padStart(15, "0")}-0000-${id.slice(4)}`,
     };
-    events.push({ ...envelope, hash: hashEvent(envelope) });
+    const event = { ...content, hash: hashEvent(content), replica, seq: index + 1, ...(prev ? { prev } : {}) };
+    prev = linkAfter(prev, event.hash);
+    events.push(event);
   }
-  return { replica, page: { protocol: 1, ledger: sharedLedger, events, withheld: [], blobs: [], heads: {}, owned: [replica], divergences: [], more: false } };
+  return { replica, page: { protocol: 1, ledger: sharedLedger, events, withheld: [], blobs: [], heads: {}, divergences: [], more: false } };
 }
 
 describe("copies of one replica", () => {
@@ -59,7 +47,7 @@ describe("copies of one replica", () => {
     await original.append([{ activity: edit(["src/original.ts"]) }]);
     await copy.append([{ activity: edit(["src/copy.ts"]) }]);
     await syncLedger(original, localTransport(host));
-    expect(await syncLedger(copy, localTransport(host))).toMatchObject({ complete: true, renumbered: [{ events: 1 }], pushed: 1 });
+    expect(await syncLedger(copy, localTransport(host))).toMatchObject({ complete: true, moved: [{ events: 1 }], pushed: 1 });
     expect(await paths(host)).toEqual(["src/copy.ts", "src/original.ts", "src/shared.ts"]);
   });
 
@@ -69,13 +57,13 @@ describe("copies of one replica", () => {
     const original = await openTestLedger({ now: time.now });
     for (let index = 0; index < 150; index += 1) await original.append([{ activity: edit([`src/${index}.ts`]) }]);
     await syncLedger(original, localTransport(host));
-    const copy = await copyOf(original, 130, time.now);
+    const copy = await copyOf(original, { upTo: 130, now: time.now });
     for (let index = 0; index < 30; index += 1) await copy.addReceipt(receipt(`Copy ${index}`));
     time.advance(90 * 86_400_000);
     await maintainLedger(host, { activityDays: 1 });
     const report = await syncLedger(copy, localTransport(host));
     // 30 receipts and their numbers. None of the 130 shared events is sent twice.
-    expect(report).toMatchObject({ complete: true, renumbered: [{ events: 60 }] });
+    expect(report).toMatchObject({ complete: true, moved: [{ events: 60 }] });
     expect(await titles(host)).toHaveLength(30);
   });
 
@@ -85,28 +73,28 @@ describe("copies of one replica", () => {
     const other = await openTestLedger();
     for (let index = 0; index < 90; index += 1) await original.append([{ activity: edit([`src/${index}.ts`]) }]);
     await syncLedger(original, localTransport(host));
-    const copy = await copyOf(original, 40);
+    const copy = await copyOf(original, { upTo: 40 });
     for (const name of ["x", "y"]) await copy.append([{ activity: edit([`src/copy-${name}.ts`]) }]);
     const direct = localTransport(host);
     const report = await syncLedger(copy, {
       ...direct,
-      async hashes(request) {
+      async links(request) {
         await other.append([{ activity: edit(["src/busy.ts"]) }]);
         await syncLedger(other, localTransport(host));
-        return direct.hashes(request);
+        return direct.links(request);
       },
     });
-    expect(report).toMatchObject({ complete: true, renumbered: [{ events: 2 }] });
+    expect(report).toMatchObject({ complete: true, moved: [{ events: 2 }] });
     expect((await paths(host)).filter((file) => file.startsWith("src/copy"))).toEqual(["src/copy-x.ts", "src/copy-y.ts"]);
   });
 
-  it("keep the order of their judgments when renumbered", async () => {
+  it("keep the order of their judgments when moved", async () => {
     const time = new TestTime();
     const host = await openTestLedger({ now: time.now });
     const original = await openTestLedger({ now: time.now });
     const rule = await original.addKnowledge({ type: "decision", title: "Rule", body: [], origin: human });
     await syncLedger(original, localTransport(host));
-    const copy = await copyOf(original, Infinity, time.now);
+    const copy = await copyOf(original, { now: time.now });
     time.advance(1_000);
     await copy.assess(rule.id, { status: "confirmed", reason: "Early", origin: human });
     time.advance(1_000);
@@ -137,6 +125,192 @@ describe("copies of one replica", () => {
     const everything = ["Another computer after the backup", "Before the backup", "Host work after the backup", "Restored host work"];
     for (const ledger of [backup, client, other]) expect(await titles(ledger)).toEqual(everything);
     expect(await visible(client)).toEqual(await visible(backup));
+  });
+});
+
+describe("copies that parted ways", () => {
+  const by = (thread: string) => ({ ...agent, thread, session: `session-${thread}` });
+
+  it("settle, however many of them return to a restored host", async () => {
+    const time = new TestTime();
+    const now = (): number => (time.value += 1_000);
+    const host = await openTestLedger({ now });
+    const one = await openTestLedger({ now, numbering: false });
+    const two = await openTestLedger({ now, numbering: false });
+    await host.append([{ activity: edit(["base"]) }]);
+    for (const client of [one, two]) await syncLedger(client, localTransport(host));
+    const backup = await copyOf(host, { now });
+    // Only one client saw what the old host wrote, and only the other saw what its backup did.
+    for (let index = 0; index < 3; index += 1) await host.append([{ activity: edit([`old-${index}`]) }]);
+    await syncLedger(one, localTransport(host));
+    for (let index = 0; index < 3; index += 1) await backup.append([{ activity: edit([`new-${index}`]) }]);
+    await syncLedger(two, localTransport(backup));
+    for (let round = 0; round < 3; round += 1) for (const client of [one, two]) await syncLedger(client, localTransport(backup));
+    expect(await paths(backup)).toEqual(["base", "new-0", "new-1", "new-2", "old-0", "old-1", "old-2"]);
+    for (const client of [one, two]) {
+      expect(await syncLedger(client, localTransport(backup))).toMatchObject({ pulled: 0, pushed: 0, moved: [] });
+      expect(await visible(client)).toEqual(await visible(backup));
+    }
+  });
+
+  it("send events they share only once", async () => {
+    const host = await openTestLedger();
+    const original = await openTestLedger({ numbering: false });
+    await original.append([{ activity: edit(["shared"]) }]);
+    await syncLedger(original, localTransport(host));
+    const early = await copyOf(original);
+    await early.append([{ activity: edit(["early"]) }]);
+    await original.append([{ activity: edit(["unsent-1"]) }, { activity: edit(["unsent-2"]) }]);
+    const late = await copyOf(original);
+    await late.append([{ activity: edit(["late"]) }]);
+    for (let round = 0; round < 2; round += 1) for (const ledger of [early, original, late]) await syncLedger(ledger, localTransport(host));
+    expect(await paths(host)).toEqual(["early", "late", "shared", "unsent-1", "unsent-2"]);
+    for (const ledger of [early, original, late]) expect(await visible(ledger)).toEqual(await visible(host));
+  });
+
+  it("keep content that only the log they leave had", async () => {
+    const host = await openTestLedger();
+    const original = await openTestLedger({ numbering: false });
+    await original.append([{ activity: edit(["base"]) }]);
+    await syncLedger(original, localTransport(host));
+    const other = await copyOf(original);
+    await original.append([{ activity: edit(["one"]), patches: { one: "+1\n" } }, { activity: edit(["two"]) }]);
+    const late = await copyOf(original);
+    await late.append([{ activity: edit(["three"]) }]);
+    await other.append([{ activity: edit(["elsewhere"]) }]);
+    for (const ledger of [other, original]) await syncLedger(ledger, localTransport(host));
+    // The late copy learns of the moved log first, and notes that it has those events already.
+    const page = await readPage(host, { since: {}, exclude: [other.replica] });
+    expect(await applyPage(late, page)).toMatchObject({ applied: 0, withheld: 2 });
+    for (let round = 0; round < 2; round += 1) for (const ledger of [late, original, other]) await syncLedger(ledger, localTransport(host));
+    for (const ledger of [host, late, original, other]) {
+      expect(await paths(ledger)).toEqual(["base", "elsewhere", "one", "three", "two"]);
+      expect(await visible(ledger)).toEqual(await visible(host));
+      expect(await ledger.store.blobs()).toHaveLength(1);
+    }
+  });
+
+  it("keep the only copy of another computer's work", async () => {
+    const host = await openTestLedger();
+    const worker = await openTestLedger({ numbering: false });
+    const reader = await openTestLedger({ numbering: false });
+    await worker.append([{ activity: edit(["base"]) }]);
+    for (const ledger of [worker, reader]) await syncLedger(ledger, localTransport(host));
+    const [oldHost, oldWorker] = [await copyOf(host), await copyOf(worker)];
+    await worker.addReceipt(receipt("Real work"));
+    for (const ledger of [worker, reader]) await syncLedger(ledger, localTransport(host));
+    // Both machines die. The worker's backup writes first, in the places its lost work had.
+    await oldWorker.append([{ activity: edit(["after"]) }]);
+    await syncLedger(oldWorker, localTransport(oldHost));
+    expect(await syncLedger(reader, localTransport(oldHost))).toMatchObject({ complete: true });
+    for (const ledger of [reader, oldHost]) {
+      expect(await titles(ledger)).toEqual(["Real work"]);
+      expect(await paths(ledger)).toEqual(["after", "base"]);
+    }
+  });
+
+  it("never mix up what an event refers to", async () => {
+    const time = new TestTime();
+    const now = (): number => (time.value += 1_000);
+    const host = await openTestLedger({ now });
+    const one = await openTestLedger({ now, numbering: false });
+    const two = await openTestLedger({ now, numbering: false });
+    await host.append([{ activity: edit(["base"], by("base")) }]);
+    for (const client of [one, two]) await syncLedger(client, localTransport(host));
+    const backup = await copyOf(host, { now });
+    // Two different records take the same places, and both get a revision from another computer.
+    const old = await host.addReceipt(receipt("Private work", { origin: by("private") }));
+    await syncLedger(one, localTransport(host));
+    await one.revise(old.id, { title: "Private work, explained" }, { origin: by("private") });
+    const good = await backup.addReceipt(receipt("Good work", { origin: by("good") }));
+    await syncLedger(two, localTransport(backup));
+    await two.revise(good.id, { title: "Good work, explained" }, { origin: by("good") });
+    for (let round = 0; round < 2; round += 1) for (const client of [two, one]) await syncLedger(client, localTransport(backup));
+    expect(await titles(backup)).toEqual(["Good work, explained", "Private work, explained"]);
+    await one.erase({ threads: ["private"], reason: "Deleted" });
+    for (const client of [one, two]) await syncLedger(client, localTransport(backup));
+    for (const ledger of [backup, one, two]) {
+      expect((await ledger.records()).items).toMatchObject([{ revisions: 2, conflicts: [], fields: { title: "Good work, explained" } }]);
+    }
+  });
+
+  it("lose the patches of what is erased, wherever the events moved", async () => {
+    const host = await openTestLedger();
+    const writer = await openTestLedger({ numbering: false });
+    const reader = await openTestLedger({ numbering: false });
+    await writer.append([{ activity: edit(["base"], by("base")) }]);
+    for (const ledger of [writer, reader]) await syncLedger(ledger, localTransport(host));
+    const [oldHost, oldWriter] = [await copyOf(host), await copyOf(writer)];
+    await writer.append([{ activity: edit(["secret.ts"], by("private")), patches: { "secret.ts": "+private words\n" } }]);
+    for (const ledger of [writer, reader]) await syncLedger(ledger, localTransport(host));
+    await oldWriter.append([{ activity: edit(["new"], by("base")) }]);
+    await syncLedger(oldWriter, localTransport(oldHost));
+    await syncLedger(reader, localTransport(oldHost));
+    await writer.erase({ threads: ["private"], reason: "Deleted" });
+    for (let round = 0; round < 2; round += 1) for (const ledger of [writer, reader]) await syncLedger(ledger, localTransport(oldHost));
+    for (const ledger of [writer, reader, oldHost]) {
+      expect(await ledger.store.blobs()).toEqual([]);
+      expect(await paths(ledger)).toEqual(["base", "new"]);
+    }
+  });
+
+  it("are repaired once by two syncs that overlap", async () => {
+    const next = random(7);
+    for (let run = 0; run < 15; run += 1) {
+      const host = await openTestLedger();
+      const original = await openTestLedger({ numbering: false });
+      await original.append([{ activity: edit(["base"]) }]);
+      await syncLedger(original, localTransport(host));
+      const copy = await copyOf(original);
+      for (let index = 0; index < 6; index += 1) {
+        await original.append([{ activity: edit([`a${index}`]) }]);
+        await copy.append([{ activity: edit([`b${index}`]) }]);
+      }
+      await syncLedger(original, localTransport(host));
+      const direct = localTransport(host);
+      const slowly = <Q, R>(call: (request: Q) => Promise<R>) => async (request: Q): Promise<R> => {
+        for (let turns = next() * 30; turns > 0; turns -= 1) await null;
+        return call(request);
+      };
+      const slow = { pull: slowly(direct.pull), push: slowly(direct.push), links: slowly(direct.links) };
+      const reports = await Promise.all([1, 2].map(() => syncLedger(copy, slow, { maxEvents: 2 })));
+      expect(reports.every((report) => report.complete)).toBe(true);
+      await syncLedger(original, direct);
+      expect(await paths(host)).toHaveLength(13);
+      for (const ledger of [original, copy]) expect(await visible(ledger)).toEqual(await visible(host));
+    }
+  });
+});
+
+describe("reading while something else writes", () => {
+  it("sends a page from one state when an erasure lands in between", async () => {
+    const source = await openTestLedger();
+    for (let index = 0; index < 30; index += 1) await source.append([{ activity: edit([`f${index}`], { ...agent, thread: `thread-${index % 3}` }) }]);
+    for (let turns = 0; turns < 20; turns += 1) {
+      const ledger = await copyOf(source);
+      const reading = readPage(ledger, { since: {} });
+      for (let turn = 0; turn < turns; turn += 1) await null;
+      await ledger.erase({ threads: ["thread-1"], reason: "Deleted" });
+      const { events, withheld } = await reading;
+      expect(events.length + withheld.reduce((sum, range) => sum + range.last - range.first + 1, 0)).toBe(30);
+    }
+  });
+
+  it("shows records at every moment of a rebuild", async () => {
+    const ledger = await openTestLedger();
+    for (let index = 0; index < 40; index += 1) {
+      await ledger.append(Array.from({ length: 50 }, (_, item) => ({ activity: edit([`bulk/${index}-${item}`]) })));
+    }
+    await ledger.addReceipt(receipt("Always here"));
+    let done = false;
+    const rebuild = ledger.rebuildIndex().then(() => (done = true));
+    let looks = 0;
+    for (; !done; looks += 1) {
+      expect(await titles(ledger)).toEqual(["Always here"]);
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+    await rebuild;
+    expect(looks).toBeGreaterThan(2);
   });
 });
 
@@ -178,8 +352,8 @@ describe("sync with trouble on one replica", () => {
     const server = createSyncHost(host);
     const limited = await syncLedger(replacement, {
       pull: (request) => server.pull(request),
-      push: (request) => server.push(request, { replicas: [replacement.replica] }),
-      hashes: (request) => server.hashes(request),
+      push: (page) => server.push(page, { replicas: [replacement.replica] }),
+      links: (request) => server.links(request),
     });
     expect(limited).toMatchObject({ complete: false, rejected: [{ replica: lost.replica }] });
     expect(await syncLedger(replacement, localTransport(host))).toMatchObject({ complete: true });
@@ -258,7 +432,7 @@ describe("the file store under stress", () => {
     // A directory where the temporary file goes stands in for a disk that refuses the write.
     const { mkdir } = await import("node:fs/promises");
     await mkdir(`${file}.${process.pid}.tmp`);
-    await expect(store.compact()).rejects.toThrow();
+    await expect(store.compact({ generation: await store.generation() })).rejects.toThrow();
     expect(await readFile(file, "utf8")).toBe(before);
   });
 
@@ -273,6 +447,25 @@ describe("the file store under stress", () => {
     await utimes(`${file}.lock`, new Date(0), new Date(0));
     await ledger.append([{ activity: edit(["src/a.ts"]) }]);
     await expect(stat(`${file}.lock`)).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it("shows everything after another process rewrote the file", async () => {
+    const file = path.join(await temporaryDirectory(), "ledger.jsonl");
+    const time = new TestTime();
+    const one = await openTestLedger({ store: openFileStore({ path: file }), now: time.now });
+    const two = await openTestLedger({ store: openFileStore({ path: file }), now: time.now });
+    await one.append([{ activity: edit(["old"]) }]);
+    await one.addReceipt(receipt("Kept"));
+    expect(await two.append([])).toEqual([]);
+    time.advance(10 * 86_400_000);
+    await maintainLedger(one, { activityDays: 1 });
+    await two.append([]);
+    expect(await titles(two)).toEqual(["Kept"]);
+    await two.append([{ activity: edit(["new"]) }]);
+    for (const ledger of [one, two]) {
+      await ledger.append([]);
+      expect([await titles(ledger), await paths(ledger)]).toEqual([["Kept"], ["new"]]);
+    }
   });
 
   it("shows another process's work without losing its own index", async () => {
@@ -300,16 +493,33 @@ describe("a host with a broken or hostile client", () => {
     const host = await openTestLedger();
     await host.addReceipt(receipt("Someone else's work"));
     const { page, replica } = forge([{ kind: "erasure", erasure: { activityPaths: ["**"], reason: "Everything" } }]);
-    expect(await createSyncHost(host).push({ page }, client)).toMatchObject({ applied: 0, rejected: [{ replica, reason: "This client may not erase history" }] });
+    expect(await createSyncHost(host).push(page, client)).toMatchObject({ applied: 0, rejected: [{ replica, reason: "This client may not erase history" }] });
     expect(await titles(host)).toHaveLength(1);
-    expect(await createSyncHost(host).push({ page }, { ...client, erasures: true })).toMatchObject({ applied: 1 });
+    expect(await createSyncHost(host).push(page, { ...client, erasures: true })).toMatchObject({ applied: 1 });
+  });
+
+  it("refuses an erasure that is dressed up as history already gone", async () => {
+    const host = await openTestLedger();
+    const victim = await openTestLedger({ numbering: false });
+    for (let index = 0; index < 5; index += 1) await victim.addReceipt(receipt(`Work ${index}`));
+    await syncLedger(victim, localTransport(host));
+    const events = await victim.store.events(victim.replica, 0, 100);
+    const { page } = forge([]);
+    const push = (range: LedgerWithheldRange) => createSyncHost(host).push({ ...page, withheld: [range] }, { ...client, erasures: false });
+    const [honest] = withholdEvents(events, "erased");
+    expect(await push(honest!)).toMatchObject({ withheld: 0, divergences: [] });
+    // Only the last hash is right, so the range claims to be another history.
+    const forged = { ...honest!, hashes: "0".repeat(shortHashLength * (events.length - 1)) + honest!.hashes.slice(-shortHashLength) };
+    expect(await push(forged)).toMatchObject({ withheld: 0, divergences: [{ replica: victim.replica }] });
+    expect(await titles(host)).toHaveLength(5);
+    expect((await host.status()).withheld).toEqual({ erased: 0, expired: 0 });
   });
 
   it("keeps numbering after a client claims an enormous number", async () => {
     const host = await openTestLedger();
     const record = `rcp_${"0".repeat(26)}`;
     const { page } = forge([{ kind: "receipt", record, parents: [], fields: receipt("Big") }, { kind: "number", record, number: 999_999_999 }]);
-    await createSyncHost(host).push({ page }, client);
+    await createSyncHost(host).push(page, client);
     expect((await host.addReceipt(receipt("Next"))).label).toBe("R1");
   });
 
@@ -322,7 +532,7 @@ describe("a host with a broken or hostile client", () => {
       })),
     );
     const started = performance.now();
-    await createSyncHost(host).push({ page }, client);
+    await createSyncHost(host).push(page, client);
     expect(performance.now() - started).toBeLessThan(20_000);
     expect((await host.records({ status: ["superseded"], limit: 100 })).items).toHaveLength(60);
   });
@@ -342,7 +552,7 @@ describe("a host with a broken or hostile client", () => {
     const host = await openTestLedger();
     const record = `rcp_${"1".repeat(26)}`;
     const { page } = forge(Array.from({ length: 150 }, (_, index) => ({ kind: "receipt", record, parents: [], fields: receipt("Same", { areas: [`area${index}`] }) })));
-    await createSyncHost(host).push({ page }, client);
+    await createSyncHost(host).push(page, client);
     const settled = await host.revise(record, { title: "Settled" }, { origin: human });
     expect(settled).toMatchObject({ heads: [expect.any(String)], conflicts: [] });
     expect(settled.fields.areas).toHaveLength(150);
@@ -376,13 +586,11 @@ describe("a judgment dated far in the future", () => {
     expect((await host.record(rule.id))?.truth.status).toBe("superseded");
 
     // Once its clock is right, the computer's new events carry the right time.
-    const before = broken.replica;
     const store = broken.store;
     wrong = time.value;
     store.close = async () => undefined;
     await broken.close();
     const fixed = await openTestLedger({ store, now: time.now });
-    expect(fixed.replica).not.toBe(before);
     await fixed.append([{ activity: edit(["src/now.ts"]) }]);
     expect((await fixed.activity({ path: "src/now.ts" })).items[0]?.clock.startsWith(String(time.value).padStart(15, "0"))).toBe(true);
     expect(await syncLedger(fixed, localTransport(host))).toMatchObject({ complete: true });
@@ -396,12 +604,13 @@ describe("erased content", () => {
     const [event] = await ledger.store.events(ledger.replica, 0, 1);
     const { salt: _salt, hash: _hash, ...known } = event!;
     await ledger.erase({ sessions: ["session-1"], reason: "Requested" });
-    const kept = await ledger.store.hashAt(ledger.replica, 1);
+    const [kept] = await ledger.store.withheld();
     const unsalted = Array.from({ length: 10_000 }, (_, code) => {
       const body = JSON.parse(JSON.stringify(known.body).replace("4821", String(code).padStart(4, "0"))) as LedgerEventBody;
-      return shortHash(hashEvent({ ...known, body } as Omit<LedgerEvent, "hash">));
+      return shortHash(hashEvent({ ...known, body } as LedgerEvent));
     });
-    expect(unsalted).not.toContain(kept);
+    expect(kept?.hashes).toHaveLength(shortHashLength);
+    expect(unsalted).not.toContain(kept?.hashes);
   });
 
   it.each(storeKinds.filter((kind) => kind !== "memory"))("is cleared from the %s store even when the first attempt was cut off", { timeout: 30_000 }, async (kind) => {
@@ -479,15 +688,34 @@ describe("events from a newer version", () => {
 
   it.each(storeKinds)("are kept and passed on without being read (%s)", async (kind) => {
     const host = await openTestLedger({ store: await openStore(kind) });
-    const { page, replica } = forge([future, newActivity, { kind: "activity", activity: edit(["src/b.ts"]) }]);
+    const { page } = forge([future, newActivity, { kind: "activity", activity: edit(["src/b.ts"]) }]);
     expect(await applyPage(host, page)).toMatchObject({ applied: 3, rejected: [] });
     expect(await paths(host)).toEqual(["src/b.ts"]);
     const reader = await openTestLedger();
     await syncLedger(reader, localTransport(host));
-    expect((await reader.store.event(replica, 1))?.body).toEqual(future);
+    expect((await reader.store.event(page.events[0]!.id))?.body).toEqual(future);
     await host.rebuildIndex();
     expect(await visible(host)).toEqual(await visible(reader));
     expect(await host.erase({ threads: ["thread-7"], reason: "Deleted" })).toMatchObject({ events: 1 });
+  });
+
+  it("are erased with what they were built on, name, or belong to", async () => {
+    const host = await openTestLedger();
+    const [record, fact] = [`rcp_${"1".repeat(26)}`, `knw_${"2".repeat(26)}`];
+    const kept = { ...agent, thread: "thread-2", session: "session-2" };
+    const first = forge([
+      { kind: "receipt", record, parents: [], fields: receipt("Base", { origin: kept }) },
+      { kind: "receipt", record, parents: [], by: agent, fields: receipt("Private words", { origin: kept }) },
+    ]);
+    const later = forge([
+      { kind: "receipt", record, parents: [first.page.events[1]!.id], by: kept, fields: { ...receipt("Private words, extended", { origin: kept }), outcome: "paused" } },
+      { kind: "assessment", assessment: { target: fact, status: "archived", reason: "About the erased record", origin: kept } },
+      { kind: "activity", activity: { ...edit(["secret/plan.md"], kept), type: "teleport" } },
+    ] as unknown as LedgerEventBody[]);
+    for (const { page } of [first, later]) expect(await applyPage(host, page)).toMatchObject({ rejected: [] });
+    await host.erase({ threads: ["thread-1"], records: [fact], activityPaths: ["secret/**"], reason: "Deleted" });
+    expect(await host.store.events(later.replica, 0, 10)).toEqual([]);
+    expect((await host.store.events(first.replica, 0, 10)).map((event) => event.seq)).toEqual([1]);
   });
 });
 
@@ -508,6 +736,61 @@ describe("recording at the edges", () => {
     // The same request again is still recognized by its redacted key.
     await recorder.pullRequest({ url: "https://sam:hunter2222@example.com/pull/1", state: "open" });
     expect((await ledger.activity({ types: ["pull-request"] })).items).toHaveLength(1);
+  });
+
+  it("never cuts a secret in half, and hides what a renamed file was", async () => {
+    const ledger = await openTestLedger();
+    const secret = "hunter2-Zx81kd-correcthorse";
+    const recorder = new LedgerRecorder(ledger, { origin: agent, policy: { exclude: ["private/**"] } });
+    // Every cut position from before the secret to after it.
+    for (let pad = 120; pad < 200; pad += 3) {
+      await recorder.command({ text: `./login -d '{"user":"${"u".repeat(pad)}","password":"${secret}","remember":true}'`, exitCode: 1 });
+      await recorder.request(`Use {"filler":"${"f".repeat(800 + pad)}","password":"${secret}","x":1}`);
+      await recorder.command({ text: `deploy --target ${"x".repeat(pad)} --password "correct horse battery staple and more"`, exitCode: 0 });
+    }
+    const events = JSON.stringify(await ledger.store.events(ledger.replica, 0, 500));
+    expect(events).not.toContain("hunter2");
+    expect(events).not.toContain("correct horse");
+
+    await recorder.edit({
+      files: [
+        { path: "config.txt", previousPath: ".env", kind: "renamed" },
+        { path: "public/x.ts", previousPath: "private/client.ts", kind: "renamed" },
+        { path: "public/y.ts", previousPath: "public/z.ts", kind: "renamed" },
+      ],
+      patches: { "config.txt": "+swordfish\n", "public/x.ts": "+acme\n", "public/y.ts": "+fine\n" },
+    });
+    expect((await ledger.activity({ types: ["edit"] })).items[0]?.activity.files).toEqual([
+      { path: "config.txt", previousPath: ".env", kind: "renamed", omitted: "secret" },
+      { path: "public/x.ts", kind: "added", omitted: "excluded" },
+      { path: "public/y.ts", previousPath: "public/z.ts", kind: "renamed", patch: expect.any(String) },
+    ]);
+  });
+
+  it("asks nothing when two computers recorded the same commit", async () => {
+    const time = new TestTime();
+    const now = (): number => (time.value += 1_000);
+    const host = await openTestLedger({ now });
+    const commit = { sha: "a".repeat(40), subject: "Fix uploads", files: [{ path: "src/upload.ts", kind: "modified" as const }], at: "2026-12-01T10:00:09Z" };
+    const computers = await Promise.all(
+      ["laptop", "desktop"].map(async (computer) => {
+        const ledger = await openTestLedger({ now, numbering: false });
+        const recorder = new LedgerRecorder(ledger, { origin: { ...agent, computer, thread: computer, session: computer } });
+        if (computer === "laptop") {
+          await recorder.request("Retry uploads");
+          await recorder.edit({ files: commit.files });
+          await recorder.command({ text: "npm test", exitCode: 0 });
+        }
+        await recorder.commits([commit]);
+        await consolidateSession(ledger, { session: computer });
+        return ledger;
+      }),
+    );
+    for (let round = 0; round < 2; round += 1) for (const ledger of computers) await syncLedger(ledger, localTransport(host));
+    for (const ledger of [host, ...computers]) {
+      const { items } = await ledger.records();
+      expect(items).toMatchObject([{ conflicts: [], fields: { commits: [commit.sha] } }]);
+    }
   });
 
   it("records a change of any size, and says how much it left out", async () => {

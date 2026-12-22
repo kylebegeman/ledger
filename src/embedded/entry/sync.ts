@@ -15,10 +15,8 @@ export type {
 export { createSyncHost, exportBundle, importBundle, joinLedger, localTransport, syncLedger } from "../synchronize.js";
 export type {
   LedgerBundleSummary,
-  LedgerHashesRequest,
+  LedgerLinksRequest,
   LedgerPullRequest,
-  LedgerPushRequest,
-  LedgerSplit,
   LedgerSyncClient,
   LedgerSyncHost,
   LedgerSyncReport,

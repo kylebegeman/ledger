@@ -18,7 +18,7 @@ import { LedgerError } from "../machine.js";
 import { canonicalJson, sha256 } from "./identity.js";
 import { MemoryLedgerStore } from "./memoryStore.js";
 import type { LedgerEvent, LedgerWithheldRange } from "./model.js";
-import { storeConflict, type LedgerStore, type LedgerStoreBatch } from "./store.js";
+import { storeConflict, type LedgerCompactOptions, type LedgerStore, type LedgerStoreBatch } from "./store.js";
 
 const fileFormat = 1;
 
@@ -28,7 +28,7 @@ interface JournalLine {
   readonly commits?: number;
   readonly events?: readonly LedgerEvent[];
   readonly withhold?: readonly LedgerWithheldRange[];
-  readonly truncate?: { readonly replica: string; readonly from: number };
+  readonly truncate?: readonly { readonly replica: string; readonly from: number }[];
   readonly blobs?: readonly { readonly hash: string; readonly clock: string; readonly data: string }[];
   readonly dropBlobs?: readonly string[];
   readonly meta?: Readonly<Record<string, string | null>>;
@@ -77,9 +77,10 @@ class FileLedgerStore extends MemoryLedgerStore {
   }
 
   /** Rewrite the journal as the current state, without removed content. */
-  override async compact(): Promise<void> {
-    // The index lives in memory only, so the count of commits is all a rewrite has to keep.
-    const { commits } = this;
+  override async compact(options: LedgerCompactOptions): Promise<number> {
+    if (options.generation !== this.commits) throw storeConflict();
+    // Counted as a commit, so a process that read the old file reads the new one before it goes on.
+    const commits = this.commits + 1;
     const events = [...this.log.values()].flatMap((replica) => [...replica.values()]);
     const lines: JournalLine[] = [
       { meta: Object.fromEntries(this.metadata) },
@@ -107,9 +108,11 @@ class FileLedgerStore extends MemoryLedgerStore {
         closeSync(handle);
       }
       renameSync(temporary, this.file);
+      this.commits = commits;
       this.size = content.length;
       this.inode = statSync(this.file).ino;
     });
+    return commits;
   }
 
   private load(): void {
@@ -265,7 +268,7 @@ function removeQuietly(file: string): void {
 
 function journalLine(batch: LedgerStoreBatch): JournalLine | undefined {
   const line: JournalLine = {
-    ...(batch.truncate ? { truncate: batch.truncate } : {}),
+    ...(batch.truncate?.length ? { truncate: batch.truncate } : {}),
     ...(batch.events?.length ? { events: batch.events } : {}),
     ...(batch.withhold?.length ? { withhold: batch.withhold } : {}),
     ...(batch.blobs?.length

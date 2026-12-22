@@ -155,9 +155,11 @@ export async function resumeCapture(ledger: Ledger, target: CaptureTarget): Prom
       previous.head !== undefined &&
       previous.head !== current.head &&
       (current.head === undefined || (await tryGit(target.root, ["merge-base", "--is-ancestor", previous.head, current.head])) === undefined);
+    // Git may have removed the old commit since. Then nothing says which commits are new.
+    const known = previous.head !== undefined && (await tryGit(target.root, ["cat-file", "-e", `${previous.head}^{commit}`])) !== undefined;
     let recovered = 0;
     let skipped = 0;
-    if (previous.head && current.head && previous.head !== current.head) {
+    if (known && previous.head && current.head && previous.head !== current.head) {
       const total = Number(await git(target.root, ["rev-list", "--count", "--first-parent", `${previous.head}..${current.head}`, "--"]));
       skipped = Math.max(0, total - (target.maxCommits ?? defaultMaxCommits));
       for (;;) {
@@ -175,7 +177,9 @@ export async function resumeCapture(ledger: Ledger, target: CaptureTarget): Prom
       await recorder.gap(
         { reason: gap, from: previous.at, to, recoveredCommits: recovered },
         gap === "history-rewritten"
-          ? "The branch history was rewritten, so earlier commits may no longer be on it."
+          ? known || !current.head
+            ? "The branch history was rewritten, so earlier commits may no longer be on it."
+            : "The last commit seen here is no longer in Git, so commits made since then were not recorded."
           : gap === "bulk-import"
             ? `${skipped} older ${skipped === 1 ? "commit" : "commits"} arrived at once and ${skipped === 1 ? "was" : "were"} left out. Git still has the full history.`
             : "Files changed while nothing was recording. Edits that were overwritten are not in this history.",

@@ -1,7 +1,6 @@
 import { isCoveragePattern } from "../pathPatterns.js";
 import { canonicalJson, compareText } from "./identity.js";
 import {
-  eventId,
   type LedgerAssessment,
   type LedgerEvent,
   type LedgerKnowledgeFields,
@@ -104,7 +103,7 @@ export function foldRecord(id: string, events: readonly LedgerEvent[]): FoldedRe
   const kind = first.body.kind;
   const revisions = ordered.filter((event): event is RevisionEvent => isRevision(event) && event.body.kind === kind);
   const replaced = new Set(revisions.flatMap((event) => event.body.parents));
-  const heads = revisions.filter((event) => !replaced.has(eventId(event)));
+  const heads = revisions.filter((event) => !replaced.has(event.id));
   const merged = mergeHeads(revisions, heads);
   const latest = revisions.at(-1) as RevisionEvent;
   const numbers = ordered.flatMap((event) =>
@@ -116,7 +115,7 @@ export function foldRecord(id: string, events: readonly LedgerEvent[]): FoldedRe
       revisions.find((event) =>
         event.body.fields.relations?.some((candidate) => `${candidate.type}\n${candidate.target}` === key),
       ) ?? latest;
-    return { relation, event: eventId(declared), clock: declared.clock, at: declared.at, answers: declared.body.answers ?? [] };
+    return { relation, event: declared.id, clock: declared.clock, at: declared.at, answers: declared.body.answers ?? [] };
   });
   return {
     id,
@@ -127,15 +126,26 @@ export function foldRecord(id: string, events: readonly LedgerEvent[]): FoldedRe
     firstClock: first.clock,
     clock: latest.clock,
     revisions: revisions.length,
-    heads: heads.map(eventId),
+    heads: heads.map((event) => event.id),
     conflicts: merged.conflicts,
     ...(numbers[0] ? { number: numbers[0] } : {}),
     assessments: ordered.flatMap((event) =>
-      event.body.kind === "assessment" ? [{ assessment: event.body.assessment, event: eventId(event), clock: event.clock, at: event.at }] : [],
+      event.body.kind === "assessment" ? [{ assessment: event.body.assessment, event: event.id, clock: event.clock, at: event.at }] : [],
     ),
     relations,
   };
 }
+
+/**
+ * Facts about the work rather than choices about it. Two computers can each
+ * derive one commit's receipt and differ on these, and asking someone to pick
+ * would not help, so a fixed rule does.
+ */
+const settledFields: Readonly<Record<string, (values: readonly unknown[], revisions: readonly RevisionEvent[]) => unknown>> = {
+  origin: (_values, revisions) => (revisions[0] as RevisionEvent).body.fields.origin,
+  startedAt: (values) => [...(values as readonly string[])].sort()[0],
+  completedAt: (values) => [...(values as readonly string[])].sort().at(-1),
+};
 
 interface Side {
   readonly fields: LedgerRecordFields;
@@ -155,6 +165,12 @@ function mergeHeads(
   const fields: Record<string, unknown> = {};
   const conflicts: LedgerFieldConflict[] = [];
   for (const name of [...names].sort()) {
+    const settle = settledFields[name];
+    if (settle) {
+      const present = [base[name], ...sides.map((side) => (side.fields as unknown as Record<string, unknown>)[name])].filter((value) => value !== undefined);
+      if (present.length > 0) fields[name] = settle(present, revisions);
+      continue;
+    }
     const values = sides.map((side) => ({ value: (side.fields as unknown as Record<string, unknown>)[name], event: side.event }));
     const changed = values.filter((item) => !same(item.value, base[name]));
     const distinct = changed.filter((item, index) => changed.findIndex((other) => same(other.value, item.value)) === index);
@@ -175,7 +191,7 @@ function mergeHeads(
           .filter((item, index) => latestFirst.findIndex((other) => same(other.value, item.value)) === index)
           .map((item) => ({
             value: item.value ?? null,
-            event: eventId(item.event),
+            event: item.event.id,
             at: item.event.at,
             origin: item.event.body.by ?? item.event.body.fields.origin,
           })),
@@ -222,7 +238,7 @@ function same(left: unknown, right: unknown): boolean {
 
 /** The latest revision that every head descends from. */
 function commonAncestor(revisions: readonly RevisionEvent[], heads: readonly RevisionEvent[]): RevisionEvent | undefined {
-  const byId = new Map(revisions.map((event) => [eventId(event), event]));
+  const byId = new Map(revisions.map((event) => [event.id, event]));
   const ancestors = heads.map((head) => {
     const seen = new Set<string>();
     const queue = [...head.body.parents];
@@ -234,7 +250,7 @@ function commonAncestor(revisions: readonly RevisionEvent[], heads: readonly Rev
     }
     return seen;
   });
-  return [...revisions].reverse().find((event) => ancestors.every((seen) => seen.has(eventId(event))));
+  return [...revisions].reverse().find((event) => ancestors.every((seen) => seen.has(event.id)));
 }
 
 const relationStatus: Partial<Record<LedgerRelation["type"], LedgerTruthStatus>> = {

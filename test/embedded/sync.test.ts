@@ -1,7 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { applyPage, decodeCheckpoint, encodeCheckpoint, readPage } from "../../src/embedded/exchange.js";
 import { hashEvent } from "../../src/embedded/identity.js";
-import { MemoryLedgerStore } from "../../src/embedded/memoryStore.js";
 import { maintainLedger } from "../../src/embedded/retention.js";
 import {
   createSyncHost,
@@ -12,18 +11,7 @@ import {
   syncLedger,
   type LedgerSyncTransport,
 } from "../../src/embedded/synchronize.js";
-import { agent, check, edit, human, openStore, openTestLedger, receipt, storeKinds, TestTime, visible } from "./support.js";
-
-/** Mulberry32: small, seeded, and evenly spread. */
-function random(seed: number): () => number {
-  let state = seed;
-  return () => {
-    state = (state + 0x6d2b79f5) | 0;
-    let value = Math.imul(state ^ (state >>> 15), 1 | state);
-    value = (value + Math.imul(value ^ (value >>> 7), 61 | value)) ^ value;
-    return ((value ^ (value >>> 14)) >>> 0) / 2 ** 32;
-  };
-}
+import { agent, check, copyOf, edit, human, openStore, openTestLedger, random, receipt, storeKinds, TestTime, visible } from "./support.js";
 
 describe("sync", () => {
   it("survives a connection that drops, repeats, and delays messages", async () => {
@@ -45,7 +33,7 @@ describe("sync", () => {
         if (lost) throw new Error("response lost");
         return result;
       },
-      hashes: (request) => direct.hashes(request),
+      links: (request) => direct.links(request),
     };
     for (let attempt = 0; attempt < 200; attempt += 1) {
       try {
@@ -79,7 +67,7 @@ describe("sync", () => {
     const altered = { ...page, events: [{ ...event!, at: "2020-01-01T00:00:00.000Z" }] };
     expect((await applyPage(host, altered)).rejected[0]?.reason).toContain("does not match its hash");
     const server = createSyncHost(host);
-    expect(await server.push({ page }, { replicas: ["rep_11111111111111111111111111"] })).toMatchObject({ applied: 0, rejected: [{ replica: client.replica }] });
+    expect(await server.push(page, { replicas: ["rep_11111111111111111111111111"] })).toMatchObject({ applied: 0, rejected: [{ replica: client.replica }] });
     await expect(applyPage(host, { ...page, ledger: "led_11111111111111111111111111" })).rejects.toMatchObject({ code: "sync-incompatible" });
     await expect(applyPage(host, { ...page, protocol: 9 as 1 })).rejects.toMatchObject({ code: "sync-incompatible" });
     expect((await host.status()).vector).toEqual({});
@@ -180,20 +168,14 @@ describe("sync", () => {
     await syncLedger(original, localTransport(host));
 
     // The copy starts from a backup taken after two events, then both keep working.
-    const copyStore = new MemoryLedgerStore();
-    await copyStore.commit({
-      generation: 0,
-      events: await original.store.events(original.replica, 0, 2),
-      meta: { ledger: original.id, replica: original.replica, "owned-replicas": JSON.stringify([original.replica]), numbering: "on" },
-    });
-    const copy = await openTestLedger({ store: copyStore });
+    const copy = await copyOf(original, { upTo: 2 });
     const changed = await copy.addReceipt(receipt("Written by the copy"));
     await copy.revise(changed.id, { title: "Revised by the copy" }, { origin: agent });
     await original.append([{ activity: edit(["src/d.ts"]) }]);
     await syncLedger(original, localTransport(host));
 
     const report = await syncLedger(copy, localTransport(host));
-    expect(report).toMatchObject({ complete: true, renumbered: [{ replica: original.replica, events: 3 }] });
+    expect(report).toMatchObject({ complete: true, moved: [{ replica: original.replica, events: 3 }] });
     expect(copy.replica).not.toBe(original.replica);
     await syncLedger(original, localTransport(host));
     expect(await visible(copy)).toEqual(await visible(host));
@@ -207,13 +189,7 @@ describe("sync", () => {
     const original = await openTestLedger();
     for (const name of ["a", "b", "c"]) await original.append([{ activity: edit([`src/${name}.ts`]) }]);
     await syncLedger(original, localTransport(host));
-    const store = new MemoryLedgerStore();
-    await store.commit({
-      generation: 0,
-      events: await original.store.events(original.replica, 0, 1),
-      meta: { ledger: original.id, replica: original.replica, "owned-replicas": JSON.stringify([original.replica]) },
-    });
-    const restored = await openTestLedger({ store });
+    const restored = await copyOf(original, { upTo: 1 });
     expect(await syncLedger(restored, localTransport(host))).toMatchObject({ pulled: 2, pushed: 0 });
     await restored.append([{ activity: edit(["src/d.ts"]) }]);
     expect(await syncLedger(restored, localTransport(host))).toMatchObject({ pushed: 1 });
@@ -290,7 +266,7 @@ describe("sync", () => {
   });
 
   it("encodes a resumable checkpoint", async () => {
-    const heads = { rep_00000000000000000000000000: { seq: 12, hash: "0123456789ab" } };
+    const heads = { rep_00000000000000000000000000: { seq: 12, link: "0123456789ab" } };
     expect(decodeCheckpoint(encodeCheckpoint(heads))).toEqual(heads);
     expect(() => decodeCheckpoint("bm9wZQ")).toThrow("Invalid Ledger checkpoint");
   });

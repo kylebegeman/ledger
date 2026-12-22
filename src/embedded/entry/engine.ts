@@ -7,7 +7,7 @@ export { createId, stableId, type LedgerIdPrefix } from "../identity.js";
 export { openLedger, type Ledger } from "../ledger.js";
 export type * from "../ledger.js";
 export type * from "../model.js";
-export { eventId, isRecordId, ledgerActivityTypes, ledgerKnowledgeTypes, ledgerReceiptOutcomes, ledgerRelationTypes, ledgerTruthStatuses } from "../model.js";
+export { isEventId, isRecordId, ledgerActivityTypes, ledgerKnowledgeTypes, ledgerReceiptOutcomes, ledgerRelationTypes, ledgerTruthStatuses } from "../model.js";
 export { isInForce } from "../project.js";
 export type { LedgerFieldConflict, LedgerKnowledge, LedgerReceipt, LedgerRecord, LedgerTruth } from "../project.js";
 export { maintainLedger, type LedgerMaintenanceReport, type LedgerRetention, type MaintainOptions } from "../retention.js";

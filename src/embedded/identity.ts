@@ -1,11 +1,11 @@
 import { createHash, randomBytes } from "node:crypto";
 import { LedgerError } from "../machine.js";
-import type { LedgerEvent } from "./model.js";
+import { shortHash, type LedgerEvent } from "./model.js";
 
 const alphabet = "0123456789abcdefghjkmnpqrstvwxyz";
 const idLength = 26;
 
-export type LedgerIdPrefix = "led" | "rep" | "rcp" | "knw";
+export type LedgerIdPrefix = "led" | "rep" | "evt" | "rcp" | "knw";
 
 /** A globally unique id that sorts by creation time. */
 export function createId(prefix: LedgerIdPrefix, now = Date.now()): string {
@@ -66,36 +66,42 @@ export function sha256(content: string | Uint8Array): string {
   return createHash("sha256").update(content).digest("hex");
 }
 
-export function hashEvent(event: Omit<LedgerEvent, "hash">): string {
-  const { v, replica, seq, clock, at, body, salt, prev } = event;
-  return sha256(canonicalJson({ v, replica, seq, clock, at, body, salt, prev }));
+/** Hash of what an event says. Its place in a log is not part of it. */
+export function hashEvent(event: Pick<LedgerEvent, "v" | "id" | "clock" | "at" | "body" | "salt">): string {
+  const { v, id, clock, at, body, salt } = event;
+  return sha256(canonicalJson({ v, id, clock, at, body, salt }));
+}
+
+/** Chain a place in a log to the one before it. Only short hashes go in, so it works for removed events. */
+export function linkAfter(prev: string | undefined, hash: string): string {
+  return shortHash(sha256(`${prev ?? ""}:${shortHash(hash)}`));
 }
 
 /** How far ahead of this computer a clock may pull the local one. */
 export const maxClockDriftMs = 5 * 60_000;
-
+/** A stored clock further ahead than this was written while the computer's clock was wrong. */
+const maxOwnDriftMs = 60 * 60_000;
 const maxCounter = 0xffff;
 
 /**
- * A hybrid logical clock: wall time, then a counter, then the replica. It never
- * goes backwards, and it moves past every event it has seen, so an edit made
- * after reading another edit always sorts later, even with skewed clocks.
+ * A hybrid logical clock: wall time, a counter, and the event's own id. It
+ * moves past every event it has seen, so an edit made after reading another
+ * one sorts later, even when two computers' clocks differ.
  */
 export class LedgerClock {
   private wall = 0;
   private counter = 0;
 
   constructor(
-    private readonly replica: string,
     private readonly now: () => number,
-    /** Where this replica's own clock stopped. It is continued even when the computer's clock went back. */
+    /** Where this computer's clock stopped. */
     last?: string,
   ) {
     const parsed = last ? parseClock(last) : undefined;
-    if (parsed) ({ wall: this.wall, counter: this.counter } = parsed);
+    if (parsed && parsed.wall <= now() + maxOwnDriftMs) ({ wall: this.wall, counter: this.counter } = parsed);
   }
 
-  tick(): string {
+  tick(id: string): string {
     const now = Math.floor(this.now());
     if (now > this.wall) {
       this.wall = now;
@@ -106,12 +112,12 @@ export class LedgerClock {
       this.wall += 1;
       this.counter = 0;
     }
-    return formatClock(this.wall, this.counter, this.replica);
+    return `${this.current()}-${id.slice(4)}`;
   }
 
-  /** The latest clock handed out or seen. */
+  /** The latest time handed out or seen. */
   current(): string {
-    return formatClock(this.wall, this.counter, this.replica);
+    return `${String(this.wall).padStart(15, "0")}-${this.counter.toString(16).padStart(4, "0")}`;
   }
 
   /** Move past a clock seen elsewhere. A clock from too far in the future is ignored. */
@@ -126,23 +132,11 @@ export class LedgerClock {
   }
 }
 
-/** The same moment in another replica's log. */
-export function moveClock(clock: string, replica: string): string {
-  const parsed = parseClock(clock);
-  if (!parsed) throw new LedgerError("invalid-argument", `Not a Ledger clock: ${clock}`);
-  return formatClock(parsed.wall, parsed.counter, replica);
-}
-
-function formatClock(wall: number, counter: number, replica: string): string {
-  return `${String(wall).padStart(15, "0")}-${counter.toString(16).padStart(4, "0")}-${replica}`;
-}
-
-export function parseClock(
-  clock: string,
-): { readonly wall: number; readonly counter: number; readonly replica: string } | undefined {
-  const match = /^(\d{15})-([0-9a-f]{4})-(rep_[0-9a-z]{26})$/.exec(clock);
+/** Read a clock. An event's clock also ends with the event's id, without its prefix. */
+export function parseClock(clock: string): { readonly wall: number; readonly counter: number; readonly id?: string } | undefined {
+  const match = /^(\d{15})-([0-9a-f]{4})(?:-([0-9a-z]{26}))?$/.exec(clock);
   if (!match) return undefined;
-  return { wall: Number(match[1]), counter: Number.parseInt(match[2] as string, 16), replica: match[3] as string };
+  return { wall: Number(match[1]), counter: Number.parseInt(match[2] as string, 16), ...(match[3] ? { id: `evt_${match[3]}` } : {}) };
 }
 
 /** The smallest clock at or after a moment, for time range queries. */

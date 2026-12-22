@@ -1,6 +1,6 @@
 import { LedgerError } from "../machine.js";
 import { coveragePatternMatches } from "../pathPatterns.js";
-import { canonicalJson, clockAt, compareText, createId, createSalt, hashEvent, LedgerClock, moveClock, parseClock, sha256 } from "./identity.js";
+import { canonicalJson, clockAt, compareText, createId, createSalt, hashEvent, LedgerClock, linkAfter, parseClock, sha256, stableId } from "./identity.js";
 import {
   eachEvent,
   eachEventOf,
@@ -12,10 +12,8 @@ import {
   storedRecord,
 } from "./indexing.js";
 import {
-  eventId,
   isRecordId,
   ledgerEventVersion,
-  parseEventId,
   shortHash,
   type LedgerActivity,
   type LedgerActivityType,
@@ -33,6 +31,7 @@ import {
   type LedgerRelation,
   type LedgerTruthStatus,
   type LedgerVector,
+  type LedgerWithheldRange,
 } from "./model.js";
 import {
   canConfirm,
@@ -50,6 +49,10 @@ import { isUnderstood, maxAnswers, maxBlobBytes, maxEventBlobBytes, maxEventByte
 import {
   clockedBlobs,
   eventSubject,
+  mergeRanges,
+  rangeHash,
+  storeConflict,
+  withheldAt,
   withholdEvents,
   type LedgerFindQuery,
   type LedgerStore,
@@ -170,6 +173,14 @@ export interface LedgerChangeNotice {
   readonly records: readonly string[];
 }
 
+interface BranchPlace {
+  /** Short hash of the event at this place. */
+  readonly hash: string;
+  readonly event?: LedgerEvent;
+  readonly reason?: LedgerWithheldRange["reason"];
+  readonly id?: string;
+}
+
 interface BodyInput {
   readonly body: LedgerEventBody;
   readonly at?: string;
@@ -182,8 +193,6 @@ const identityKeys = new Set([
   "record", "target", "parents", "answers", "reverts", "patch", "output", "activity", "sha", "commit", "commits", "thread", "session", "run", "kind",
 ]);
 const maxNumberJump = 100_000;
-/** A stored clock this far ahead was written by a wrong one. */
-const clockResetMs = 60 * 60_000;
 /** Set when removed text may still be in the file. */
 const scrubKey = "scrub";
 
@@ -205,7 +214,6 @@ export class Ledger {
   private replicaId = "";
   private ledgerId = "";
   private numbers = true;
-  private owned: readonly string[] = [];
   /** The store generation this process's state matches. */
   private generation = -1;
   private tail: Promise<unknown> = Promise.resolve();
@@ -222,7 +230,7 @@ export class Ledger {
     readonly now: () => number,
     private readonly redact: (text: string) => string,
   ) {
-    this.clock = new LedgerClock("", now);
+    this.clock = new LedgerClock(now);
   }
 
   get id(): string {
@@ -237,20 +245,13 @@ export class Ledger {
     return this.numbers;
   }
 
-  /** Replica ids this one answers for: its own, and earlier ones it continued from. */
-  get ownedReplicas(): readonly string[] {
-    return this.owned;
-  }
-
   /** @internal Claim an empty store, or check that a used one is the Ledger that was asked for. */
   async start(options: Pick<OpenLedgerOptions, "ledger" | "numbering">): Promise<void> {
     if (!this.ledgerId) {
-      const replica = createId("rep", this.now());
       await this.commit({
         meta: {
           ledger: options.ledger ?? createId("led", this.now()),
-          replica,
-          "owned-replicas": JSON.stringify([replica]),
+          replica: createId("rep", this.now()),
           numbering: options.numbering === false ? "off" : "on",
           projection: String(projectionVersion),
         },
@@ -288,30 +289,44 @@ export class Ledger {
     return result;
   }
 
+  /** @internal Read several things from one state. Call it inside `transact`, which starts over when another process wrote in between. */
+  async consistent<T>(read: () => Promise<T>): Promise<T> {
+    const changed = async (): Promise<boolean> => (await this.store.generation()) !== this.generation;
+    let result: T;
+    try {
+      result = await read();
+    } catch (error) {
+      if (await changed()) throw storeConflict();
+      throw error;
+    }
+    if (await changed()) throw storeConflict();
+    return result;
+  }
+
   /** @internal Commit against the generation this process has read. */
   async commit(batch: Omit<LedgerStoreBatch, "generation">): Promise<void> {
     this.generation = await this.store.commit({ ...batch, generation: this.generation });
   }
 
+  /** @internal */
+  async compact(options: { readonly scrub?: boolean } = {}): Promise<void> {
+    this.generation = await this.store.compact({ ...options, generation: this.generation });
+  }
+
   /** Read everything that decides how this process writes. */
   private async load(): Promise<void> {
     this.generation = await this.store.generation();
-    const [ledger, replica, numbering, owned, clock] = await Promise.all(
-      ["ledger", "replica", "numbering", "owned-replicas", "clock"].map((key) => this.store.meta(key)),
+    const [ledger, replica, numbering, clock] = await Promise.all(
+      ["ledger", "replica", "numbering", "clock"].map((key) => this.store.meta(key)),
     );
     if (!ledger || !replica) return;
     this.ledgerId = ledger;
     this.replicaId = replica;
     this.numbers = numbering !== "off";
-    this.owned = JSON.parse(owned ?? "[]") as readonly string[];
-    this.clock = new LedgerClock(replica, this.now, clock);
+    this.clock = new LedgerClock(this.now, clock);
     this.erasures = new ErasureFilter();
     for (const event of await this.store.about("erasure")) {
       if (event.body.kind === "erasure") this.erasures.add(event.body.erasure);
-    }
-    if (clock && (parseClock(clock)?.wall ?? 0) > this.now() + clockResetMs) {
-      // This computer's clock was wrong when it last wrote. Its log goes on under another id, with the right time.
-      await this.continueAs(createId("rep", this.now()));
     }
     if (!this.store.durableIndex || (await this.store.meta("projection")) !== String(projectionVersion)) await this.reindex();
     if (await this.store.meta(scrubKey)) await this.scrub();
@@ -322,24 +337,21 @@ export class Ledger {
     await this.transact(() => this.reindex());
   }
 
+  /** One commit, so readers see the old index or the new one, and two processes cannot keep undoing each other. */
   private async reindex(): Promise<void> {
-    await this.commit({ clearIndex: true, ...(this.store.durableIndex ? { meta: { projection: null } } : {}) });
-    await projectAll(this.store, (change) => this.commit(this.store.durableIndex ? change : { index: change.index ?? [] }));
-    if (this.store.durableIndex) await this.commit({ meta: { projection: String(projectionVersion) } });
+    const { index, relabel } = await projectAll(this.store);
+    await this.commit({
+      clearIndex: true,
+      index,
+      ...(relabel.length > 0 ? { relabel } : {}),
+      ...(this.store.durableIndex ? { meta: { projection: String(projectionVersion) } } : {}),
+    });
   }
 
   /** @internal Clear removed text from the file. The mark was committed with the removal, so a crash only delays this. */
   async scrub(): Promise<void> {
-    await this.store.compact({ scrub: true });
+    await this.compact({ scrub: true });
     await this.commit({ meta: { [scrubKey]: null } });
-  }
-
-  private async continueAs(replica: string): Promise<void> {
-    const owned = [...new Set([...this.owned, this.replicaId, replica])];
-    await this.commit({ meta: { replica, "owned-replicas": JSON.stringify(owned), clock: null } });
-    this.replicaId = replica;
-    this.owned = owned;
-    this.clock = new LedgerClock(replica, this.now);
   }
 
   /** Be told after each change this process stores. Returns a function that stops the notices. */
@@ -377,7 +389,7 @@ export class Ledger {
         if (key) {
           const [known] = await this.store.about(`key:${key}`);
           if (known) {
-            ids[position] = eventId(known);
+            ids[position] = known.id;
             continue;
           }
           const earlier = keys.get(key);
@@ -390,7 +402,7 @@ export class Ledger {
         bodies.push({ position, at: input.at, body: { kind: "activity", activity: this.withBlobs(input, blobs) } });
       }
       const events = await this.write(bodies, blobs);
-      for (const [index, body] of bodies.entries()) ids[body.position] = eventId(events[index] as LedgerEvent);
+      for (const [index, body] of bodies.entries()) ids[body.position] = (events[index] as LedgerEvent).id;
       return inputs.map((_, position) => {
         const id = ids[position];
         return id?.startsWith("@") ? ids[Number(id.slice(1))] : id;
@@ -500,9 +512,9 @@ export class Ledger {
   private async currentSetting(name: string): Promise<{ readonly value: unknown; readonly events: readonly string[] }> {
     const events = (await this.store.about(`setting:${name}`)).filter((event) => event.body.kind === "setting");
     const answered = new Set(events.flatMap((event) => (event.body.kind === "setting" ? (event.body.answers ?? []) : [])));
-    const open = events.filter((event) => !answered.has(eventId(event)));
+    const open = events.filter((event) => !answered.has(event.id));
     const latest = open.at(-1);
-    return { value: latest?.body.kind === "setting" ? latest.body.value : undefined, events: open.map(eventId).reverse() };
+    return { value: latest?.body.kind === "setting" ? latest.body.value : undefined, events: open.map((event) => event.id).reverse() };
   }
 
   /**
@@ -545,7 +557,7 @@ export class Ledger {
     const record = await this.require(ref);
     return (await this.store.about(record.id)).flatMap((event) =>
       event.body.kind === "receipt" || event.body.kind === "knowledge"
-        ? [{ event: eventId(event), at: event.at, parents: event.body.parents, by: event.body.by ?? event.body.fields.origin, fields: event.body.fields }]
+        ? [{ event: event.id, at: event.at, parents: event.body.parents, by: event.body.by ?? event.body.fields.origin, fields: event.body.fields }]
         : [],
     );
   }
@@ -604,8 +616,7 @@ export class Ledger {
   }
 
   async activityById(id: string): Promise<LedgerActivityRecord | undefined> {
-    const parsed = parseEventId(id);
-    const event = parsed ? await this.store.event(parsed.replica, parsed.seq) : undefined;
+    const event = await this.store.event(id);
     if (event?.body.kind !== "activity") return undefined;
     return { id, at: event.at, clock: event.clock, activity: event.body.activity };
   }
@@ -655,8 +666,10 @@ export class Ledger {
       this.store.find({ scope: "activity", all: ["type:gap"], limit: maxLimit }),
       this.store.withheld(),
     ]);
-    const withheld = { erased: 0, expired: 0 };
-    for (const range of ranges) withheld[range.reason] += range.last - range.first + 1;
+    const withheld = {
+      erased: new Set(ranges.flatMap((range) => range.ids ?? [])).size,
+      expired: ranges.reduce((sum, range) => sum + (range.reason === "expired" ? range.last - range.first + 1 : 0), 0),
+    };
     return {
       ledger: this.ledgerId,
       replica: this.replicaId,
@@ -707,7 +720,7 @@ export class Ledger {
   async collect(filter: ErasureFilter): Promise<readonly LedgerEvent[]> {
     const events = new Map<string, LedgerEvent>();
     await eachEvent(this.store, async (page) => {
-      for (const event of page) if (filter.matches(event)) events.set(eventId(event), event);
+      for (const event of page) if (filter.matches(event)) events.set(event.id, event);
     });
     for (const [id, event] of await erasedDescendants(this.store, events.keys())) events.set(id, event);
     return [...events.values()];
@@ -775,24 +788,23 @@ export class Ledger {
   ): Promise<{ readonly events: readonly LedgerEvent[]; readonly counters: Record<string, string> }> {
     const head = (await this.store.heads())[this.replicaId];
     const start = head?.seq ?? 0;
-    let prev = start > 0 ? head?.hash : undefined;
+    let prev = head?.link;
     const events: LedgerEvent[] = [];
     const add = ({ body, at }: BodyInput): void => {
-      const envelope = {
+      const id = createId("evt", this.now());
+      const content = {
         v: ledgerEventVersion,
-        replica: this.replicaId,
-        seq: start + events.length + 1,
-        clock: this.clock.tick(),
+        id,
+        clock: this.clock.tick(id),
         at: new Date(at ?? this.now()).toISOString(),
         body: this.clean(body),
         salt: createSalt(),
-        ...(prev ? { prev } : {}),
       };
-      const event = { ...envelope, hash: hashEvent(envelope) };
+      const event = { ...content, hash: hashEvent(content), replica: this.replicaId, seq: start + events.length + 1, ...(prev ? { prev } : {}) };
       if (Buffer.byteLength(JSON.stringify(event)) > maxEventBytes) {
         throw new LedgerError("resource-limit-exceeded", `A Ledger event may hold at most ${maxEventBytes} bytes`);
       }
-      prev = shortHash(event.hash);
+      prev = linkAfter(prev, event.hash);
       events.push(event);
     };
     inputs.forEach(add);
@@ -821,62 +833,77 @@ export class Ledger {
   }
 
   /**
-   * @internal Move a replica's events from a sequence number on into this
-   * process's log under a new id. Their content, times, and order stay. Used
-   * when another copy of the replica wrote different events there.
+   * @internal Two copies of a replica hold different events after a place.
+   * Move the events here to another log, so both copies can be kept.
+   *
+   * The new log's id comes from where the branch starts, and an event's
+   * content does not include its place. So every computer that holds this
+   * branch builds the same log from it, and moving it twice adds nothing.
    */
-  async renumber(replica: string, from: number): Promise<number> {
-    const moved: LedgerEvent[] = [];
-    await eachEventOf(this.store, replica, from - 1, async (events) => void moved.push(...events));
-    const next = createId("rep", this.now());
-    const renamed = new Map(moved.map((event, index) => [eventId(event), `${next}:${index + 1}`]));
+  async moveBranch(replica: string, after: number): Promise<number> {
+    let branch = await this.readBranch(replica, after);
+    if (branch.length === 0) return 0;
+    const moved = branch.length;
+    const name = (log: string, seq: number, hash: string): string => stableId("rep", ["branch", log, String(seq), hash]);
+    let log = name(replica, after + 1, (branch[0] as BranchPlace).hash);
+    let held = await this.readBranch(log, 0);
+    for (;;) {
+      const parted = branch.findIndex((place, index) => index < held.length && held[index]?.hash !== place.hash);
+      if (parted < 0) break;
+      // Another copy of this branch went on differently in turn. Only what differs moves again.
+      branch = branch.slice(parted);
+      log = name(log, parted + 1, (branch[0] as BranchPlace).hash);
+      held = await this.readBranch(log, 0);
+    }
+    // The log here is a beginning of this branch, or the other way round. Continue where it ends, or
+    // sooner when it holds places whose content is only in the log this leaves.
+    const missing = held.findIndex((place, index) => !place.event && branch[index]?.event);
+    const start = missing < 0 ? Math.min(held.length, branch.length) : missing;
+    const places = missing < 0 ? branch : Array.from({ length: Math.max(held.length, branch.length) }, (_, index) => (branch[index]?.event ? branch[index] : (held[index] ?? branch[index])) as BranchPlace);
+    let prev = start > 0 ? await this.store.linkAt(log, start) : undefined;
     const events: LedgerEvent[] = [];
-    for (const [index, { at, body, salt, clock }] of moved.entries()) {
-      const last = events.at(-1);
-      const envelope = {
-        v: ledgerEventVersion,
-        replica: next,
-        seq: index + 1,
-        clock: moveClock(clock, next),
-        at,
-        body: renameRefs(body, renamed),
-        salt,
-        ...(last ? { prev: shortHash(last.hash) } : {}),
-      };
-      events.push({ ...envelope, hash: hashEvent(envelope) });
+    const ranges: LedgerWithheldRange[] = [];
+    for (const [index, place] of places.entries()) {
+      if (index < start) continue;
+      const seq = index + 1;
+      if (place.event) {
+        const { prev: _prev, ...rest } = place.event;
+        events.push({ ...rest, replica: log, seq, ...(prev ? { prev } : {}) });
+      } else {
+        const { reason = "moved", id } = place;
+        ranges.push({ replica: log, first: seq, last: seq, reason, from: prev ?? "", hashes: place.hash, ...(reason === "erased" && id ? { ids: [id] } : {}) });
+      }
+      prev = linkAfter(prev, place.hash);
     }
-    const current = replica === this.replicaId;
-    const owned = [...new Set([...this.owned, next])];
+    // This computer may have been the one writing that log, and another copy still is.
+    const next = replica === this.replicaId ? createId("rep", this.now()) : undefined;
     await this.commit({
-      truncate: { replica, from },
+      truncate: [{ replica, from: after + 1 }, ...(missing < 0 ? [] : [{ replica: log, from: missing + 1 }])],
       events,
-      meta: { "owned-replicas": JSON.stringify(owned), ...(current ? { replica: next } : {}) },
+      withhold: mergeRanges(ranges),
+      ...(next ? { meta: { replica: next } } : {}),
     });
-    this.owned = owned;
-    if (current) {
-      this.clock = new LedgerClock(next, this.now, moveClock(this.clock.current(), next));
-      this.replicaId = next;
-    }
-    await this.reindex();
-    return events.length;
+    if (next) this.replicaId = next;
+    return moved;
   }
 
-  /** @internal Answer for the events of replicas whose history joined this one. */
-  async own(replicas: readonly string[]): Promise<void> {
-    await this.transact(async () => {
-      const owned = [...new Set([...this.owned, ...replicas])];
-      await this.commit({ meta: { "owned-replicas": JSON.stringify(owned) } });
-      this.owned = owned;
+  /** Every place of a log after one, with its event when the content is here. */
+  private async readBranch(replica: string, after: number): Promise<readonly BranchPlace[]> {
+    const head = (await this.store.heads())[replica]?.seq ?? 0;
+    const events = new Map<number, LedgerEvent>();
+    await eachEventOf(this.store, replica, after, async (page) => {
+      for (const event of page) events.set(event.seq, event);
     });
-  }
-
-  /** @internal Forget this copy of another replica's events from a sequence number on, to read them again. */
-  async forget(replica: string, from: number): Promise<number> {
-    let count = 0;
-    await eachEventOf(this.store, replica, from - 1, async (events) => void (count += events.length));
-    await this.commit({ truncate: { replica, from } });
-    await this.reindex();
-    return count;
+    const ranges = await this.store.withheld(replica);
+    return Array.from({ length: Math.max(0, head - after) }, (_, index): BranchPlace => {
+      const seq = after + 1 + index;
+      const event = events.get(seq);
+      if (event) return { hash: shortHash(event.hash), event };
+      const range = withheldAt(ranges, replica, seq);
+      if (!range) throw new LedgerError("integrity-baseline-invalid", `${replica}:${seq} is missing from this Ledger`, { replica, seq });
+      const id = range.ids?.[seq - range.first];
+      return { hash: rangeHash(range, seq), reason: range.reason, ...(id ? { id } : {}) };
+    });
   }
 
   /** What a new judgment of these records replaces. */
@@ -1045,17 +1072,4 @@ function statementTexts(record: LedgerRecord): readonly string[] {
     ...(alternatives ?? []).map((item) => `${item.option} ${item.reason}`),
     ...(followUps ?? []).map((item) => item.text),
   ];
-}
-
-/** Rewrite event ids inside a body after its events were renumbered. */
-function renameRefs(body: LedgerEventBody, renamed: ReadonlyMap<string, string>): LedgerEventBody {
-  const visit = (value: unknown): unknown => {
-    if (typeof value === "string") return renamed.get(value) ?? value;
-    if (Array.isArray(value)) return value.map(visit);
-    if (value !== null && typeof value === "object") {
-      return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, visit(item)]));
-    }
-    return value;
-  };
-  return visit(body) as LedgerEventBody;
 }
