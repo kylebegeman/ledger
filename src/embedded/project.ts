@@ -419,7 +419,8 @@ function baseTruth(record: FoldedRecord): LedgerTruth {
     return { status: "unverified", reason: "No passing check was observed for this work.", since, by };
   }
   if (by.actor.kind === "human") return { status: "confirmed", reason: "Written by a person.", since, by };
-  return { status: "unverified", reason: "Written by an agent and not confirmed yet.", since, by };
+  const reason = by.actor.kind === "agent" ? "Written by an agent and not confirmed yet." : "Not confirmed yet.";
+  return { status: "unverified", reason, since, by };
 }
 
 /** Whether a record can still guide new work. */
