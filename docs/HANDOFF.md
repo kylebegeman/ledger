@@ -1,6 +1,6 @@
 # Ledger Handoff
 
-Last updated: 2026-09-28. Written at the end of a long working session so the
+Last updated: 2026-12-22. Written at the end of a long working session so the
 next session can resume without rereading history. Update this file whenever a
 milestone lands or a plan changes; retire sections that stop being true.
 
@@ -12,10 +12,26 @@ two defects in `ledger stale`, and 0.9.4 shipped with the fixes on
 from the ground up on branch `reader-redesign`, the README was rewritten
 around it, and PR #39 merged on 2026-09-28. GitHub Pages now publishes the
 reader and public changelog. The 0.9.5 release packages this redesign and
-published on 2026-09-28. "Next slices" lists remaining product work.
+published on 2026-09-28. In December 2026 Kyle asked for Ledger to become the
+memory of every project in Loom, so 0.9.6 adds an embeddable engine beside the
+Markdown repository (D010, receipts 0204 through 0207). "Next slices" lists
+remaining product work.
 
 ## Where the product stands
 
+- In preparation: 0.9.6, on branch `embedded-memory-engine` and
+  [PR #47](https://github.com/kylebegeman/ledger/pull/47), with release record
+  `.ledger/releases/v0.9.6.md`. Kyle merges it and pushes the `v0.9.6` tag, which
+  publishes to npm.
+- Embedded engine: `src/embedded/`, documented in `docs/EMBEDDED.md`. Its event
+  format is meant to last, because histories written by 0.9.6 sync with later
+  versions. Read receipt 0204's invariants before changing `model.ts`,
+  `exchange.ts`, `synchronize.ts`, or a store. `test/embedded/convergence.test.ts`
+  compares randomized replicas; `LEDGER_SEEDS=1-6000` runs a wider range.
+- First host: Loom (`/Users/kyle/Developer/active/loom`, feature `fork-ledger`,
+  packet L127). It records every project's work, syncs through its Library, and
+  pins the exact Ledger version, so a change to the format needs a Loom release
+  on every computer.
 - Release: `@kylebegeman/ledger` 0.9.5 on npm and
   [GitHub](https://github.com/kylebegeman/ledger/releases/tag/v0.9.5), with
   release record `.ledger/releases/v0.9.5.md` and receipts 0196 through 0203.
@@ -92,6 +108,7 @@ published on 2026-09-28. "Next slices" lists remaining product work.
 | 0.9.1 | MCP on the v2 SDK (D008): `ledger mcp` and `/mcp` speak protocol 2026-07-28 and the 2025 revisions; confirmed MCP tools for new, feedback, backlog new, decision new, promote, and session start, note, and close; list cache hints and change notices on 2026-07-28; a production install of seven packages instead of the SDK's 94; the Codex installer names the app's Hooks page; product notes marked resolved; a 4.5 MB render budget here | 0171 to 0174 |
 | 0.9.2 | Complete records and a navigable reader: section bodies from the CLI, API, and MCP, and `ledger update`; `ledger context` for reviewing a change set; `doctor --fix` and a hooks health check; Go, Rust, Python, and Swift symbols from declaration outlines; reader entity views, backlinks, copy actions, palette suggestions, and changed-since-last-visit markers; plain-prose summary excerpts; an Atom feed, release permalinks, page metadata, and `render --site-url` for the public changelog; a generated command reference; scripted README screenshots and a Dossier token check | 0175 to 0186 |
 | 0.9.5 | The reader rebuilt from the ground up (D009): an overview with compact counts, recent changes, an activity chart with a table twin, releases, areas, backlog, health, and graph counts; a timeline grouped by month; sort orders, active filter chips, panel prev and next, a collapsible relationship map, and keyboard shortcuts; a public changelog with year headings and a version index; a neutral design informed by Dossier with independent tokens and a binary Light/Dark switch; an unboxed layout with recent changes first and document-style details; a rewritten README with new screenshots; a punched-receipt icon and outlined wordmark; custom pill menus, a compact filter rail, rounded row highlights, and blue accents on near-white or charcoal/slate surfaces; a recorded README tour; GitHub Pages publishing this repository's reader and changelog as the live example | 0196, 0197, 0198, 0199, 0200, 0201, 0202, 0203 |
+| 0.9.6 | Embedded Ledgers (D010): `/engine`, `/capture`, `/sync`, `/context`, and `/repository`; an append-only event log with SQLite, file, and memory stores; permanent event ids, sync that survives interruption and restored computers, erasure that reaches every replica; truth over time; briefings inside a token budget; `ledger memory`; event stream replay; MCP SDK and Zod updates | 0204 to 0207 |
 | 0.9.3 | Codex approval that survives upgrades: `hooks install --host codex --launcher` makes the hooks run a generated `.ledger/bin/ledger.mjs`, so a new version rewrites only that script and `.codex/hooks.json` stays the same; installs keep the form a file uses; doctor checks the script; the doctor symbols check names the coverage patterns when nothing is covered and the outlined languages beside TypeScript (product note 0187) | 0188 to 0191 |
 
 Read the receipts for invariants and conflict rules before touching those
@@ -303,6 +320,9 @@ is the only failure from `stale --check`; it is retained as historical context.
 
 ## Next slices, in order
 
+0. **Publish 0.9.6, then pin it in Loom.** Loom's branch `feat/project-ledger`
+   is built and tested against this package and waits only for the version on
+   npm. Roll it out to the Library's computer first.
 1. **Tell Kore when 0.9.4 is published, and nothing more.** Kore keeps
    reporting 169 stale signals until its pin moves, because the fix is in the
    tool rather than in its records. Kore's own session owns that bump across

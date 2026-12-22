@@ -17,6 +17,7 @@ docsImpact:
   status: "not-needed"
   reason: "Version floors only; no documented behavior changes."
 commits: []
+release: "v0.9.6"
 ---
 
 # 0206: Update the MCP SDK and Zod past advisories and align their ranges

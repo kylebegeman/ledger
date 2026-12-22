@@ -46,6 +46,7 @@ docsImpact:
 commits: []
 decisions:
   - "D010"
+release: "v0.9.6"
 ---
 
 # 0204: Embed Ledger in applications with sync and briefings
