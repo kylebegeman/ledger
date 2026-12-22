@@ -175,7 +175,7 @@ class SyncSession {
       difference = await this.difference();
       if (difference === undefined || difference === this.peer.rest?.difference || round >= maxRounds) break;
       if (moved > 0 && round < maxPlainRounds) continue;
-      if ((await this.reconcile()) > 0 || moved > 0) continue;
+      if ((await this.reconcile(difference)) > 0 || moved > 0) continue;
       await this.save({ rest: { difference, rejected: [...this.rejected.values()].slice(0, maxRejected) } });
       break;
     }
@@ -309,7 +309,7 @@ class SyncSession {
   }
 
   /** List what both sides hold wherever it differs, and send what either lacks. Returns how much changed. */
-  private async reconcile(): Promise<number> {
+  private async reconcile(difference: string): Promise<number> {
     const { ledger } = this;
     const horizon = laterHorizon(this.horizon, this.host.horizon);
     const sums = Object.fromEntries([...(await this.sums())].map(([part, sum]) => [part, sumText(sum)]));
@@ -337,6 +337,8 @@ class SyncSession {
     const wanted = missingHere.filter((id) => known.get(id) !== "erased");
     const moved = (await this.fetchIds(wanted)) + (await this.sendIds(missingThere));
     if (moved > 0) return moved;
+    // Another process can have brought the same events while this one did. Then they are there, and it takes another look.
+    if ((await this.difference()) !== difference) return 1;
     // Neither side changed. A version that files an event differently still has it, and anything else is a problem to report.
     const listed = new Set([...theirs.values()].flatMap((ids) => [...ids]));
     const lacking = (ids: readonly string[], reason: string): void => {
