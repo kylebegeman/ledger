@@ -80,6 +80,12 @@ export async function consolidateSession(ledger: Ledger, options: ConsolidateOpt
   return receipts;
 }
 
+/** Files a conversation changed in this checkout and did not commit, as far as the Ledger knows. */
+export async function uncommittedFiles(ledger: Ledger, origin: LedgerOrigin): Promise<{ readonly paths: readonly string[]; readonly since?: string }> {
+  if (origin.session === undefined) return { paths: [] };
+  return (await SessionView.open(ledger, { session: origin.session })).timeline.uncommittedIn(origin);
+}
+
 /** Whether a receipt is about work that is not committed. */
 function isOpen({ fields }: LedgerReceipt): boolean {
   return (fields.commits ?? []).length === 0 && (fields.activity?.edits ?? 0) + (fields.files ?? []).length > 0;

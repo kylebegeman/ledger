@@ -82,6 +82,14 @@ export class Timeline {
     return undefined;
   }
 
+  /** Files with uncommitted changes in one checkout, and when the first of those was made. */
+  uncommittedIn(origin: LedgerOrigin): { readonly paths: readonly string[]; readonly since?: string } {
+    const place = placeOf(origin);
+    const files = [...this.files.values()].flat().filter((file) => file.place === place && (file.repository === undefined || origin.repository === undefined || file.repository === origin.repository));
+    const [since] = files.flatMap((file) => file.edits.map((edit) => edit.at)).sort();
+    return { paths: files.map((file) => file.path), ...(since === undefined ? {} : { since }) };
+  }
+
   private edit(item: LedgerActivityRecord): void {
     const { origin, files = [] } = item.activity;
     const place = placeOf(origin);

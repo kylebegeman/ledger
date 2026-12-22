@@ -148,6 +148,12 @@ embed Ledger with no new dependency.
 - Consolidation never replaces what someone wrote. `authored` lists the fields
   that are theirs, and concurrent edits prefer them.
 - A check confirms a receipt only when it began after the last edit to its files.
+- Each change has one receipt that holds: every commit with all its versions, and
+  one for whatever a conversation has not committed. A receipt that is taken into
+  another one gives it everything a person or agent wrote.
+- Work lands when a version of it is seen on a landed branch or a pull request
+  from its own branch is merged. Nothing is attributed by guessing.
+- An explanation goes into one receipt, once.
 - A revision is kept for good, so consolidation writes one only when the receipt
   would say something else, within a budget per receipt.
 - One receipt that cannot be written does not keep the others from it, and an
@@ -171,23 +177,25 @@ every fix had to move places and account for the ones that were left. Events are
 now named by their content and a history is only a set, which removed the
 machinery instead of repairing it. D010 records the choice.
 
-The fourth review found that design sound, one way left for an untrusted client
-to erase, and most of its 16 defects in consolidation: every later check and pull
-request counted for every earlier receipt, so a long conversation wrote
-permanent revisions without end, a late failure made finished work unverified,
-and one bad receipt stopped all the others. Observed facts and written
-statements now live in separate fields, checks belong to a period, and each
-revision has to be worth keeping. Each defect has a test in `test/embedded/`.
+The fourth and fifth reviews found that design sound and nearly all of their 32
+defects in consolidation. Uncommitted work was split into receipts by area, which
+then had to be merged, split, and replaced. That lost words, called work landed
+that was not, brought back what was reverted or erased, and let computers take
+turns forever. Changes are now told apart by replaying the activity in
+`timeline.ts`, with one receipt for everything uncommitted, and observed facts
+and written statements live in separate fields. Each defect has a test in
+`test/embedded/`.
 
 The randomized convergence test had passed at first without ever creating a
 record, later without ever expiring one, and once more after the redesign
 because a sync repairs whatever went wrong before it. It now also compares both
 sides right after every sync, uses a host that is a client of another host,
 replays old bundles, and lets other computers write in between. A second one
-does the same for receipts, with people who correct them and an independent
-check of what counts as tested. It found computers that corrected each other
-forever, again after the rewrite, in ways no written test had. A third compares
-records that judge each other with an index built from nothing.
+does the same for receipts: three computers, people writing at any of them,
+amended commits, renames, and commits by others, with checks that no word is
+lost and every commit has a receipt that holds. It found what no written test
+had, before and after the rewrite. A third compares records that judge each
+other with an index built from nothing.
 
 On an M-series Mac with 60,000 edits and 3,000 receipts in a 143 MB SQLite
 file, recording a turn took 1 ms, a briefing 16 ms, a search 7 ms, a sync with

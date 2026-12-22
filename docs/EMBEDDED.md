@@ -59,7 +59,7 @@ const { text } = await buildBriefing(ledger, { files: ["src/upload.ts"], task: "
 ## Three levels of history
 
 - **Activity** is one thing that happened: a request, an edit, a command, a
-  test run, a commit, a release, or a gap. It never changes, and it can expire.
+  test run, a commit, an explanation, a release, or a gap. It never changes, and it can expire.
 - **Receipts** are meaningful units of completed or attempted work. They hold
   the request, the reasons, invariants, failed approaches, open work, and the
   checks that were seen to pass or fail.
@@ -68,26 +68,54 @@ const { text } = await buildBriefing(ledger, { files: ["src/upload.ts"], task: "
 
 Receipts and knowledge never expire. Neither do releases and gaps.
 
-`consolidateSession` turns activity into receipts without a model. A commit
-closes a unit of work. Edits that are not committed yet are grouped by the part
-of the project they touch, and small groups from the same run join the work
-they accompany. Running it again updates the same receipts.
+### One receipt for each change
+
+`consolidateSession` turns activity into receipts without a model. Each commit
+is one change, and what a conversation has not committed yet is one more. When a
+commit takes all of that, its receipt becomes the commit's. Running it again
+updates the same receipts.
+
+A change keeps its receipt while Git moves it around:
+
+- An amended or rebased commit is a new version of the same change. Git's author
+  date says so, which `readCommits` records as `authoredAt`.
+- It has landed once any version is seen on a landed branch, by anyone, or a pull
+  request from its own branch is merged. Give `pullRequest` its `branch`. Without
+  one, Ledger does not guess whose it is.
+- A commit that somebody else makes in the same checkout takes the conversation's
+  changes too. Put the checkout into `origin.worktree` for that.
+- A file that was added and removed again is no longer part of it, and a renamed
+  one goes on under its new name.
+- `settleCheckout` compares what is still open with Git. It finds commits made on
+  a branch that is not checked out any more, and records changes that were undone,
+  so nobody waits for them to be finished.
+
+### What Ledger saw and what people wrote
 
 What consolidation observed is in fields of its own: the files, commits, checks,
 and counts, with the activity they rest on in `evidence`. `observedStatements`
-puts them into words. The statements in a receipt are only ever what somebody
-wrote, and `annotateReceipt` adds them, during the work or after it.
+puts them into words, and `activityBehind` returns the activity.
+
+The statements in a receipt are only ever what somebody wrote. During the work,
+an agent explains it with `LedgerRecorder.explain`. Consolidation puts that into
+the receipt of the change its run was busy with at that moment, once. Pass
+`activeRun` while a run's work is not all recorded yet, and its explanations
+wait. `annotateReceipt` adds to a particular receipt at any time.
 
 A title, outcome, request, or list of files or areas that somebody writes is
 theirs from then on. The receipt names those fields in `authored`, and
-consolidation leaves them alone. There is one exception: when work that somebody
-called unfinished or finished reaches the main branch afterwards, the receipt
-says that it landed. Pass `authored: []` to `revise` to hand the fields back.
+consolidation leaves them alone. There is one exception: work that somebody
+called finished can still land. Pass `authored: []` to `revise` to hand the
+fields back.
 
-A check counts for a receipt only when all of it ran after the last edit to that
-work, so give commands their `durationMs`. A test that began before the final
+### When a check counts
+
+A check counts for a receipt only when all of it ran after the last edit to its
+files, so give commands their `durationMs`. A test that began before the final
 change proves nothing about it. Once the work is committed, checks count until
 the next edit to anything, since later ones test other work as well.
+
+### How often it writes
 
 Receipts are kept for good, and each revision holds the whole receipt. So
 consolidation writes one only when the receipt would say something else, and
@@ -95,16 +123,16 @@ less and less often while the same work goes on. Counts and the time of a
 repeated check can be up to a day old for work that is not committed yet. A
 check that no longer counts is always taken back at once.
 
-When work with a receipt becomes part of other work, because one commit took
-both, the other receipt replaces it. If somebody explained something in the old
-one, it is only marked as partially replaced, and what they wrote still holds. A
-receipt that was erased does not come back.
+### Several computers
 
-Several computers can sum up one conversation, or see the same commit. Whoever
-still has all the activity behind a receipt says what is in it, and the others
-only add news, so they settle on the same receipts. When a pulled commit got a
-receipt before the one from the conversation that made it arrived, the
-conversation's own replaces it.
+Whoever still has everything since a change began says what is in its receipt.
+The others only add news, so they settle on the same receipts even when their
+activity expired at different times.
+
+When two receipts turn out to describe one change, one absorbs the other: it
+takes over everything a person or agent wrote there, also when they write it
+later, and an `absorbs` relation marks the other one as part of it for good.
+Reverting the work does not bring the other one back.
 
 ## Observed, authored, or inferred
 
@@ -127,7 +155,8 @@ A record's `truth` says whether it still holds: `confirmed`, `unverified`,
   supersedes, reverts, invalidates, or disputes this one. A judgment also names
   the ones its writer had seen and replaces them whatever their dates say, so a
   computer whose clock was wrong cannot have the last word forever.
-- A record that was itself reverted or invalidated no longer affects others.
+- A record that was itself reverted or invalidated no longer affects others,
+  except the ones it absorbed.
   Reverting a replacement brings back what it replaced. When records judge each
   other in a circle, none came first, so all of those judgments count and `truth`
   says `circular`.
@@ -255,7 +284,8 @@ and lists such as areas and invariants combine. A field both changed shows the
 later value and is listed in `conflicts` with every candidate. `revise` then
 requires a choice for it, so an unrelated edit cannot settle it by accident.
 Values that consolidation wrote are not a disagreement: they give way to what
-someone wrote. When two computers had already merged the same edits separately,
+someone wrote. While people disagree about a title, the rest of the receipt is
+still kept up to date. When two computers had already merged the same edits separately,
 both count from that merge.
 
 Records have global ids. Labels such as `R12` are for people. If two computers
@@ -277,6 +307,11 @@ Each revision of a record holds the whole record, so when one came from an
 erased conversation, the revisions written after it go too. Earlier ones stay.
 `activityPaths` erases recorded edits of matching files; receipts that list
 such a file keep its name, and `records` erases those.
+
+Erasing a receipt also erases the request and the explanations it was made from,
+and the receipts it absorbed, which hold the same words. Its edits and commands
+stay in the activity. Consolidation does not write it again, and a commit made
+later from the same files gets a receipt of its own.
 
 `events` erases single events by id.
 

@@ -3,6 +3,7 @@ import { stat } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
 import { LedgerError } from "../machine.js";
+import { uncommittedFiles } from "./consolidate.js";
 import { sha256 } from "./identity.js";
 import type { Ledger } from "./ledger.js";
 import type { LedgerFileChange, LedgerOrigin } from "./model.js";
@@ -58,12 +59,15 @@ export async function readCommits(options: ReadCommitsOptions): Promise<readonly
   const parents = options.firstParent ? ["--first-parent"] : [];
   const listed = (await git(options.root, ["rev-list", "--reverse", ...parents, ...range, "--"])).split("\n").filter(Boolean);
   const skip = Math.max(0, Math.floor(options.skip ?? 0));
-  const wanted = listed.slice(skip, skip + Math.max(1, Math.floor(options.limit ?? 500)));
+  return describeCommits(options.root, listed.slice(skip, skip + Math.max(1, Math.floor(options.limit ?? 500))), options.firstParent === true);
+}
+
+async function describeCommits(root: string, wanted: readonly string[], firstParent: boolean): Promise<readonly CommitInput[]> {
   if (wanted.length === 0) return [];
-  const output = await git(options.root, [
+  const output = await git(root, [
     "log",
     "--no-walk=unsorted",
-    ...(options.firstParent ? ["--diff-merges=first-parent"] : []),
+    ...(firstParent ? ["--diff-merges=first-parent"] : []),
     "--no-renames",
     "--no-ext-diff",
     "--raw",
@@ -191,6 +195,68 @@ export async function resumeCapture(ledger: Ledger, target: CaptureTarget): Prom
   if (current.head) for (const release of await recentReleases(target.root, current.head)) await recorder.release(release);
   await checkpointCapture(ledger, target);
   return result;
+}
+
+const pathsAtOnce = 200;
+/** What Git notes when a commit is made in a checkout, and not when one is fetched or checked out. */
+const madeHere = /^(?:commit|cherry-pick|revert|rebase)\b/;
+
+export interface SettleResult {
+  /** Commits that were made here and that nobody had recorded. */
+  readonly commits: number;
+  /** Files whose changes are gone. */
+  readonly discarded: number;
+}
+
+/**
+ * Compare what a conversation has not committed with its checkout. A file that
+ * Git calls unchanged was either committed on a branch that is not checked out
+ * any more, and then that commit is recorded, or its changes were undone, and
+ * then that is. Otherwise it would count as unfinished work forever. Call it
+ * after `resumeCapture`, with the origin the edits were recorded with.
+ */
+export async function settleCheckout(ledger: Ledger, target: Pick<CaptureTarget, "root" | "origin" | "originOf" | "policy">): Promise<SettleResult> {
+  const nothing = { commits: 0, discarded: 0 };
+  const { paths, since } = await uncommittedFiles(ledger, target.origin);
+  const root = (await tryGit(target.root, ["rev-parse", "--show-toplevel"]))?.trim();
+  if (!root || since === undefined) return nothing;
+  const clean = await unchangedFiles(root, paths);
+  if (clean.length === 0) return nothing;
+  const recorderFor = (origin: LedgerOrigin): LedgerRecorder => new LedgerRecorder(ledger, { origin, ...(target.policy ? { policy: target.policy } : {}) });
+  // The log of a checkout names every commit made in it, whatever branch it was on.
+  const log = await tryGit(root, ["log", "-g", "-n", "500", `--since=${new Date(Date.parse(since) - 1_000).toISOString()}`, "--format=%H%x1f%gs", "HEAD", "--"]);
+  const made = [...new Set((log ?? "").split("\n").flatMap((line) => (madeHere.test(line.slice(line.indexOf("\x1f") + 1)) ? [line.slice(0, line.indexOf("\x1f"))] : [])))].reverse();
+  const missing: string[] = [];
+  for (const sha of made) if ((await ledger.store.named(`key:commit:${sha}`, 1)).length === 0) missing.push(sha);
+  let commits = 0;
+  for (const commit of await describeCommits(root, missing, true)) {
+    if (!commit.files?.some((file) => clean.includes(file.path))) continue;
+    const branch = (await tryGit(root, ["for-each-ref", "--count=1", `--contains=${commit.sha}`, "--format=%(refname:short)", "refs/heads"]))?.trim();
+    const { branch: _here, ...origin } = target.originOf?.(commit) ?? target.origin;
+    await recorderFor({ ...origin, ...(branch ? { branch } : {}) }).commits([commit]);
+    commits += 1;
+  }
+  const left = new Set((await uncommittedFiles(ledger, target.origin)).paths);
+  const gone = clean.filter((file) => left.has(file));
+  if (gone.length > 0) await recorderFor(target.origin).discard(gone);
+  return { commits, discarded: gone.length };
+}
+
+/** Which of these files have no changes that a commit would take. Ignored ones never get into a commit, so they say nothing. */
+async function unchangedFiles(root: string, paths: readonly string[]): Promise<readonly string[]> {
+  const unchanged: string[] = [];
+  for (let start = 0; start < paths.length; start += pathsAtOnce) {
+    const some = paths.slice(start, start + pathsAtOnce).filter((file) => !file.startsWith("/") && !file.startsWith("../"));
+    if (some.length === 0) continue;
+    const status = await tryGit(root, ["--literal-pathspecs", "status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored=matching", "--no-renames", "--", ...some]);
+    if (status === undefined) return [];
+    const listed = status.split("\0").filter(Boolean).map((entry) => entry.slice(3));
+    const named = new Set(listed);
+    // A folder that is ignored as a whole is listed without what is in it.
+    const folders = listed.filter((name) => name.endsWith("/"));
+    unchanged.push(...some.filter((file) => !named.has(file) && !folders.some((folder) => file.startsWith(folder))));
+  }
+  return unchanged;
 }
 
 const recentTags = 10;

@@ -919,11 +919,14 @@ YAML parser.
   limits size, and `repository.ts` converts to and from Markdown records. A copy
   remembers expired activity as one clock, the horizon, instead of event by
   event. `CONSOLIDATE_SEEDS=1-2000` searches longer for computers that disagree
-  about receipts, never stop writing them, or count a check that came too early.
-  In `consolidate.ts`, whoever still holds all the activity behind a receipt
-  replaces what it observed, and everyone else only adds. Anything a receipt is
-  worked out from has to be in its `evidence`, or a computer that lost it would
-  take its own view for the complete one.
+  about receipts, never stop writing them, lose a word, leave a commit without a
+  receipt, or count a check that came too early.
+- `timeline.ts` replays one conversation's activity and tells its changes apart.
+  It depends on nothing else. What it says about a change must not depend on
+  activity from before the change began, because another computer can have lost
+  that; `unsure` marks where it does. `consolidate.ts` matches the changes to
+  receipts and writes them. Whoever still has everything since a change began
+  replaces what was observed, and everyone else only adds.
 
 `entry/` holds the five public entry points. `ledger memory` is a thin set of
 operations over them with `workspace: "none"`, which keeps commands that take
