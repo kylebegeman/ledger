@@ -71,7 +71,7 @@ export async function consolidateSession(ledger: Ledger, options: ConsolidateOpt
     }
   };
   for (const [index, unit] of units.entries()) {
-    if (index % 50 === 49) await yieldToHost();
+    if (index % 10 === 9) await yieldToHost();
     await attempt(async () => {
       let receipt = assigned[index];
       if (receipt) receipt = await refresh(ledger, view, receipt.id, unit, unit.commit !== undefined || grouped);
