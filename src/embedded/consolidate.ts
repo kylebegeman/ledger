@@ -46,7 +46,6 @@ export async function consolidateSession(ledger: Ledger, options: ConsolidateOpt
   const existing = await sessionReceipts(ledger, options.session);
   await view.learnErased(ledger, existing);
   const assigned = assignReceipts(view, existing);
-  const receipts: LedgerReceipt[] = [];
   const written = new Map<WorkUnit, string>();
   // One receipt that cannot be written must not keep the others from it.
   const problems: unknown[] = [];
@@ -74,7 +73,6 @@ export async function consolidateSession(ledger: Ledger, options: ConsolidateOpt
       if (!receipt) return;
       for (const other of known.slice(1)) await absorb(ledger, receipt.id, other.id);
       for (const commit of unit.commits) await settleCopies(ledger, unit, receipt.id, commit.activity.commit?.sha as string);
-      receipts.push((await ledger.record(receipt.id)) as LedgerReceipt);
       written.set(unit, receipt.id);
     });
   }
@@ -85,7 +83,7 @@ export async function consolidateSession(ledger: Ledger, options: ConsolidateOpt
   // People can still write in a receipt after another one took it in.
   for (const receipt of existing) for (const target of absorbedIds(receipt)) await attempt(() => absorb(ledger, receipt.id, target, true));
   if (problems.length > 0) throw problems[0];
-  return receipts;
+  return (await Promise.all([...new Set(written.values())].map((id) => ledger.record(id)))).flatMap((record) => (record ? [record as LedgerReceipt] : []));
 }
 
 /** Files a conversation changed in this checkout and did not commit, as far as the Ledger knows. */
@@ -849,14 +847,14 @@ class SessionView {
     const own = await pages(async (cursor) => ledger.activity({ session, limit: 500, ...cursor }), maxActivity);
     // What was recorded late can be about a time that expired, when nobody knows any more what else happened.
     const since = own.length >= maxActivity ? isoAt((own.at(-1) as LedgerActivityRecord).clock) : horizon ? isoAt(horizon) : "";
-    const items = own.filter((item) => item.at >= since);
+    const items = await Promise.all(own.filter((item) => item.at >= since).map(async (item) => seenBy(ledger, session, item)));
     const places = new Map(items.flatMap(({ activity: { type, origin } }) => (type === "edit" && origin.worktree !== undefined ? [[`${origin.computer ?? ""}\n${origin.worktree}`, origin] as const] : [])));
-    const known = new Set(items.map((item) => item.id));
+    const known = new Set(items.map(factOf));
     const first = items.reduce((earliest, item) => (item.at < earliest ? item.at : earliest), "~");
     const outside: LedgerActivityRecord[] = [];
     for (const { worktree, computer } of places.values()) {
       const made = await pages(async (cursor) => ledger.activity({ types: ["commit", "merge"], worktree: worktree as string, since: first, limit: 500, ...cursor }), 2_000);
-      outside.push(...made.filter((item) => !known.has(item.id) && item.at >= first && item.activity.origin.computer === computer));
+      outside.push(...made.filter((item) => !known.has(factOf(item)) && item.at >= first && item.activity.origin.computer === computer));
     }
     // A host can report a turn's edits and commands after the fact, so go by when they happened.
     const all = [...items, ...outside].sort((left, right) => compareText(happened(left), happened(right)) || compareText(left.clock, right.clock));
@@ -1032,16 +1030,32 @@ class SessionView {
   private pullRequestsOf(commit: LedgerActivityRecord, branches: ReadonlySet<string>): readonly PullRequestStep[] {
     const position = this.timeline.at(commit);
     const matches = this.pullRequests.filter(({ branch }) => branch !== undefined && branches.has(branch) && !this.landedBranches.includes(branch));
-    const contains = ({ branch, head, closedAt = Infinity }: PullRequestStep): boolean => {
+    const contains = ({ branch, head, closedAt = Infinity }: PullRequestStep): boolean | undefined => {
       const last = head ?? this.timeline.items.filter(({ activity }, index) => index < closedAt && activity.type === "commit" && activity.origin.branch === branch).at(-1)?.activity.commit?.sha;
-      return (last === undefined ? undefined : this.timeline.leadsTo(commit.activity.commit?.sha ?? "", last)) ?? position < closedAt;
+      return last === undefined ? undefined : this.timeline.leadsTo(commit.activity.commit?.sha ?? "", last);
     };
     const open = matches.filter((step) => !step.merged);
     const merged = matches.filter((step) => step.merged && contains(step));
-    if (merged.length > 0) return merged;
+    // When nobody knows what it was built on, it went along with the first merge after it.
+    const next = matches.find((step) => step.merged && position < (step.closedAt ?? Infinity) && contains(step) === undefined);
+    if (merged.length > 0 || next) return merged.length > 0 ? merged : [next as PullRequestStep];
     const current = open.filter((step) => step.openedAt < position && (step.closedAt ?? Infinity) > position).at(-1) ?? open.find((step) => step.openedAt > position);
     return current ? [current] : [];
   }
+}
+
+/** What a conversation saw for itself, when several saw the same and another one is shown. It says which run it belongs to. */
+async function seenBy(ledger: Ledger, session: string, item: LedgerActivityRecord): Promise<LedgerActivityRecord> {
+  const { key, origin } = item.activity;
+  if (key === undefined || origin.session === session) return item;
+  for (const { id, at, clock, body } of await ledger.store.named(`key:${key}`)) {
+    if (body.kind === "activity" && body.activity.origin.session === session) return { id, at, clock, activity: body.activity };
+  }
+  return item;
+}
+
+function factOf({ id, activity }: LedgerActivityRecord): string {
+  return activity.commit?.sha ?? id;
 }
 
 /** Everyone who saw any of these commits, and on which branch. */
