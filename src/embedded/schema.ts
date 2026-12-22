@@ -158,6 +158,7 @@ const receiptFields = z.looseObject({
       at: timeText.optional(),
       activity: idText.optional(),
       commit: idText.optional(),
+      failures: count.optional(),
     }),
     500,
   ).optional(),
@@ -166,8 +167,9 @@ const receiptFields = z.looseObject({
   release: idText.optional(),
   startedAt: timeText.optional(),
   completedAt: timeText.optional(),
-  activity: z.looseObject({ edits: count, commands: count, files: count }).optional(),
-  draftTitle: z.boolean().optional(),
+  editedAt: timeText.optional(),
+  activity: z.looseObject({ edits: count, commands: count, files: count, additions: count.optional(), deletions: count.optional() }).optional(),
+  authored: list(idText, 50).optional(),
 });
 
 const knowledgeFields = z.looseObject({

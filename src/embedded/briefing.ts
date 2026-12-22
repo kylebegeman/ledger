@@ -1,7 +1,7 @@
 import { LedgerError } from "../machine.js";
 import { compareText } from "./identity.js";
 import type { Ledger, LedgerActivityRecord } from "./ledger.js";
-import type { LedgerReceiptFields, LedgerRelationType, LedgerStatement } from "./model.js";
+import type { LedgerRelationType, LedgerStatement } from "./model.js";
 import {
   foldRecord,
   isInForce,
@@ -14,6 +14,7 @@ import {
   type TruthGraph,
 } from "./project.js";
 import { eachEvent } from "./indexing.js";
+import { observedOutcome, observedStatements } from "./receipt.js";
 import { isUnderstood } from "./schema.js";
 import { clip, estimateTextTokens } from "./text.js";
 
@@ -147,7 +148,7 @@ async function briefingItems(ledger: Ledger, records: readonly LedgerRecord[]): 
     for (const statement of fields.decisions ?? []) sections.decisions.push(item(statement.text));
     for (const { option, reason } of fields.alternatives ?? []) sections.decisions.push(item(`Rejected ${option}: ${reason}`));
     for (const followUp of fields.followUps ?? []) if (!followUp.done) sections.openWork.push(item(followUp.text));
-    if (fields.outcome === "attempted") sections.openWork.push(item(`${fields.title} (not finished)`));
+    if (fields.outcome === "attempted" && record.truth.status !== "partially-superseded") sections.openWork.push(item(`${fields.title} (not finished)`));
     for (const check of fields.verification ?? []) {
       if (check.outcome === "unknown" || commands.has(check.command)) continue;
       commands.add(check.command);
@@ -420,18 +421,13 @@ export async function buildChangelog(ledger: Ledger, range: { readonly from?: st
       label: record.label,
       title: record.fields.title,
       areas: record.fields.areas ?? [],
-      verified: observedPass(record.fields),
+      verified: observedOutcome(record.fields) === "passed",
     }));
   const describe = (item: LedgerActivityRecord | undefined): { readonly version: string; readonly at: string } | undefined =>
     item?.activity.release ? { version: item.activity.release.version, at: item.at } : undefined;
   const fromRelease = describe(from);
   const toRelease = describe(to);
   return { ...(fromRelease ? { from: fromRelease } : {}), ...(toRelease ? { to: toRelease } : {}), entries };
-}
-
-function observedPass(fields: LedgerReceiptFields): boolean {
-  const observed = (fields.verification ?? []).filter((item) => item.activity !== undefined);
-  return observed.some((item) => item.outcome === "passed") && !observed.some((item) => item.outcome === "failed");
 }
 
 export interface LedgerInvestigation {
@@ -506,7 +502,7 @@ export async function traceSubject(ledger: Ledger, subject: { readonly path?: st
       why:
         record.kind === "knowledge"
           ? record.fields.body
-          : [...(record.fields.why ?? []), ...(record.fields.decisions ?? []), ...(record.fields.summary ?? [])],
+          : [...(record.fields.why ?? []), ...(record.fields.decisions ?? []), ...(record.fields.summary ?? []), ...observedStatements(record.fields)],
     }));
 }
 

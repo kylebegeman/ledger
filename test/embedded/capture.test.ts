@@ -2,11 +2,16 @@ import { execFileSync } from "node:child_process";
 import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
+import { buildBriefing } from "../../src/embedded/briefing.js";
 import { annotateReceipt, consolidateSession } from "../../src/embedded/consolidate.js";
+import { applyPage, readPage } from "../../src/embedded/exchange.js";
 import { checkpointCapture, readCommits, resumeCapture } from "../../src/embedded/gitHistory.js";
 import type { Ledger } from "../../src/embedded/ledger.js";
 import type { LedgerFileChange } from "../../src/embedded/model.js";
 import { classifyCommand, classifyPath } from "../../src/embedded/policy.js";
+import type { LedgerReceipt } from "../../src/embedded/project.js";
+import { observedStatements } from "../../src/embedded/receipt.js";
+import { maintainLedger } from "../../src/embedded/retention.js";
 import { areaOf, LedgerRecorder, symbolsFromPatch } from "../../src/embedded/recorder.js";
 import { redactSecrets } from "../../src/embedded/redact.js";
 import { localTransport, syncLedger } from "../../src/embedded/synchronize.js";
@@ -32,6 +37,9 @@ function session(ledger: Ledger, time: TestTime, run: string, branch = "feature"
     recorder,
   };
 }
+
+/** What was observed about a receipt, in words. */
+const texts = (record: LedgerReceipt | undefined): readonly string[] => (record ? observedStatements(record.fields).map((item) => item.text) : []);
 
 describe("secret redaction", () => {
   // Assembled here so no credential-shaped text sits in the repository.
@@ -145,7 +153,8 @@ describe("consolidation", () => {
       title: "Make uploads retry", outcome: "completed", request: "Make uploads retry", areas: expect.arrayContaining(["upload", "tests"]),
       activity: { edits: 62, commands: 2, files: 7 }, verification: [{ command: "npm test", outcome: "passed", activity: expect.any(String) }],
     });
-    expect(open?.fields.summary?.map((item) => item.text)).toEqual(["Changed 7 files (+124 -62) in 62 edits.", "`npm test` failed once during this work, then passed."]);
+    expect(open?.fields.summary).toBeUndefined();
+    expect(texts(open)).toEqual(["Changed 7 files (+124 -62) in 62 edits.", "`npm test` failed once during this work, then passed."]);
     expect(open?.truth).toMatchObject({ status: "confirmed" });
     expect(await consolidateSession(ledger, { session: "session-1" })).toEqual([open]);
 
@@ -179,7 +188,7 @@ describe("consolidation", () => {
     const ledger = await openTestLedger({ now: time.now });
     await session(ledger, time, "run-1").commit("6".repeat(40), "Change a", ["src/a.ts"]);
     const [receipt] = await consolidateSession(ledger, { session: "session-1" });
-    const seen = await Promise.all((receipt?.fields.summary?.[0]?.evidence ?? []).map((id) => ledger.activityById(id)));
+    const seen = await Promise.all((receipt?.fields.evidence ?? []).map(({ ref }) => ledger.activityById(ref)));
     expect(seen.map((item) => item?.activity.commit?.sha)).toEqual(["6".repeat(40)]);
   });
 
@@ -351,7 +360,545 @@ describe("consolidation", () => {
     await work.run("npm test");
     const [updated] = await consolidateSession(ledger, { session: "session-1" });
     expect(updated?.fields).toMatchObject({ title: "Surface the real network error", outcome: "completed", why: receipt?.fields.why });
-    expect(updated?.fields.summary?.map((item) => item.text)).toEqual(["The client reports it.", "Changed 1 file (+4 -2) in 2 edits."]);
+    expect(updated?.fields.summary?.map((item) => item.text)).toEqual(["The client reports it."]);
+    expect(texts(updated)).toEqual(["Changed 1 file (+4 -2) in 2 edits."]);
+  });
+
+  it("lets only the checks of a unit of work speak for it", async () => {
+    const time = new TestTime();
+    const ledger = await openTestLedger({ now: time.now });
+    const work = session(ledger, time, "run-1");
+    await work.edit("src/a/one.ts");
+    await work.run("npm test a");
+    await work.commit("1".repeat(40), "First", ["src/a/one.ts"]);
+    await work.run("npm run build");
+    await work.edit("src/b/two.ts");
+    await work.run("npm test b", 1);
+    await consolidateSession(ledger, { session: "session-1" });
+    const [first] = await ledger.recordsForCommit("1".repeat(40));
+    expect(first?.fields.verification?.map((item) => [item.command, item.outcome])).toEqual([["npm test a", "passed"], ["npm run build", "passed"]]);
+    expect(first?.truth.status).toBe("confirmed");
+    const last = await ledger.store.last();
+    await work.run("npm test everything", 1);
+    await work.recorder.pullRequest({ url: "https://example.com/pull/9", state: "open" });
+    const [again] = await consolidateSession(ledger, { session: "session-1" });
+    expect(again?.fields.pullRequests).toEqual(["https://example.com/pull/9"]);
+    // One revision for the pull request it went into, and one for the open work the failure is about.
+    expect((await ledger.store.last()) - last).toBe(4);
+  });
+
+  it("follows a commit into the pull request that was open for it", async () => {
+    const time = new TestTime();
+    const ledger = await openTestLedger({ now: time.now });
+    const work = session(ledger, time, "run-1");
+    const pull = (number: number, state: "open" | "merged" | "closed", branch = "feature") =>
+      new LedgerRecorder(ledger, { origin: { ...agent, run: "run-1", branch } }).pullRequest({ url: `https://example.com/pull/${number}`, state }).then(() => time.advance(1_000));
+    const commit = async (digit: string): Promise<void> => {
+      await work.edit(`src/${digit}.ts`);
+      await work.commit(digit.repeat(40), `Commit ${digit}`, [`src/${digit}.ts`]);
+    };
+    await commit("1");
+    await pull(7, "open", "elsewhere");
+    await pull(1, "open");
+    await commit("2");
+    await pull(1, "merged");
+    await commit("3");
+    await pull(2, "open");
+    await pull(2, "closed");
+    await commit("4");
+    await consolidateSession(ledger, { session: "session-1" });
+    const shown = (await ledger.records({ order: "oldest" })).items as readonly LedgerReceipt[];
+    expect(shown.map(({ fields }) => [fields.title, fields.pullRequests?.map((url) => url.at(-1)).join() ?? "", fields.outcome]).sort()).toEqual([
+      ["Commit 1", "1", "landed"], ["Commit 2", "1", "landed"], ["Commit 3", "2", "completed"], ["Commit 4", "", "completed"],
+    ]);
+  });
+
+  it("writes less and less about work that goes on for long", async () => {
+    const time = new TestTime();
+    const ledger = await openTestLedger({ now: time.now });
+    const work = session(ledger, time, "run-1");
+    const paths: string[] = [];
+    for (let turn = 0; turn < 150; turn += 1) {
+      paths.push(`src/part/file-with-a-long-enough-name-${turn}.ts`);
+      await work.edit(paths.at(-1)!);
+      await work.run("npm test", turn % 3 === 0 ? 1 : 0);
+      await consolidateSession(ledger, { session: "session-1" });
+    }
+    const written = async (): Promise<{ readonly bytes: number; readonly count: number }> => {
+      const events = (await eventsOf(ledger)).filter((event) => event.body.kind === "receipt");
+      return { bytes: JSON.stringify(events).length, count: events.length };
+    };
+    const { bytes, count } = await written();
+    const size = JSON.stringify((await ledger.records()).items[0]?.fields).length;
+    expect(bytes).toBeLessThan(40_000 + 8 * size);
+    expect(count).toBeLessThan(60);
+    // Whatever it left out, it never says that failing work passes, and a commit brings it up to date.
+    await work.edit(paths[0]!);
+    await work.run("npm test", 1);
+    expect((await consolidateSession(ledger, { session: "session-1" }))[0]?.truth.status).toBe("unverified");
+    await work.run("npm test");
+    await work.commit("1".repeat(40), "All of it", paths);
+    const [receipt] = await consolidateSession(ledger, { session: "session-1" });
+    expect(receipt).toMatchObject({ truth: { status: "confirmed" }, fields: { title: "All of it", activity: { edits: 151, files: 150 } } });
+    expect(receipt?.fields.files).toHaveLength(150);
+    // Nothing changes for finished work, however often it is looked at.
+    const last = await ledger.store.last();
+    for (let round = 0; round < 3; round += 1) await consolidateSession(ledger, { session: "session-1" });
+    expect(await ledger.store.last()).toBe(last);
+  });
+
+  it("does not write the same thing again because a secret was taken out of it", async () => {
+    const time = new TestTime();
+    const ledger = await openTestLedger({ now: time.now });
+    const work = session(ledger, time, "run-1");
+    const command = "npm run build -- --token=abcd1234efgh";
+    await work.ask(`Use --password=${"hunter".repeat(2)} to sign in`);
+    await work.edit("src/a.ts");
+    await work.run(command, 1);
+    await work.edit("src/a.ts");
+    await work.run(command);
+    const [receipt] = await consolidateSession(ledger, { session: "session-1" });
+    expect(texts(receipt)[1]).toBe("`npm run build -- --token=[redacted]` failed once during this work, then passed.");
+    const last = await ledger.store.last();
+    for (let round = 0; round < 3; round += 1) await consolidateSession(ledger, { session: "session-1" });
+    await ledger.revise(receipt!.id, { why: [{ text: "Run --token=abcd1234efgh", basis: "authored" }] }, { origin: human });
+    await ledger.revise(receipt!.id, { why: [{ text: "Run --token=abcd1234efgh", basis: "authored" }] }, { origin: human });
+    expect(await ledger.store.last()).toBe(last + 1);
+  });
+
+  it("goes on with the rest when one receipt was erased, and does not bring it back", async () => {
+    const time = new TestTime();
+    const ledger = await openTestLedger({ now: time.now });
+    const work = session(ledger, time, "run-1");
+    const other = session(ledger, time, "run-2");
+    const third = session(ledger, time, "run-3");
+    await work.edit("src/one/a.ts");
+    await work.commit("1".repeat(40), "First", ["src/one/a.ts"]);
+    await work.edit("src/two/a.ts", "src/two/b.ts");
+    await other.edit("src/three/a.ts", "src/three/b.ts");
+    await annotateReceipt(ledger, { origin: { ...agent, run: "run-3" }, title: "Explained", why: ["Because"] });
+    await third.edit("src/four/a.ts", "src/four/b.ts");
+    const receipts = await consolidateSession(ledger, { session: "session-1" });
+    expect(receipts.map((record) => record.fields.title).sort()).toEqual(["Changes to three", "Changes to two", "Explained", "First"]);
+    for (const { id } of receipts.filter((record) => record.fields.title !== "Changes to two")) await ledger.erase({ records: [id], reason: "Remove this one" });
+    const titles = async (): Promise<readonly string[]> => (await ledger.records()).items.map((record) => record.fields.title).sort();
+    await consolidateSession(ledger, { session: "session-1" });
+    expect(await titles()).toEqual(["Changes to two"]);
+    // Committing the work does not bring it back either, and everything else is recorded.
+    await other.commit("2".repeat(40), "Second", ["src/three/a.ts", "src/three/b.ts"]);
+    await third.commit("3".repeat(40), "Third", ["src/four/a.ts", "src/four/b.ts"]);
+    await third.edit("src/five/a.ts", "src/five/b.ts");
+    await consolidateSession(ledger, { session: "session-1" });
+    expect(await titles()).toEqual(["Changes to five", "Changes to two"]);
+    // An agent can still explain what it does next.
+    expect((await annotateReceipt(ledger, { origin: { ...agent, run: "run-3" }, title: "Next", why: ["More"] })).fields.title).toBe("Next");
+  });
+
+  it("keeps writing the other receipts when one cannot be written", async () => {
+    const time = new TestTime();
+    const ledger = await openTestLedger({ now: time.now });
+    const work = session(ledger, time, "run-1");
+    await work.edit("src/one/a.ts");
+    await work.commit("1".repeat(40), "First", ["src/one/a.ts"]);
+    await work.edit("src/two/a.ts");
+    await work.commit("2".repeat(40), "Second", ["src/two/a.ts"]);
+    const add = ledger.addReceipt.bind(ledger);
+    ledger.addReceipt = async (fields, options) => {
+      if (fields.title === "First") throw new Error("No room");
+      return add(fields, options);
+    };
+    await expect(consolidateSession(ledger, { session: "session-1" })).rejects.toThrow("No room");
+    expect((await ledger.records()).items.map((record) => record.fields.title)).toEqual(["Second"]);
+  });
+
+  it("lists the checks that matter when there are too many", async () => {
+    const time = new TestTime();
+    const ledger = await openTestLedger({ now: time.now });
+    const work = session(ledger, time, "run-1");
+    await work.edit("src/a.ts");
+    await work.run("npm test failing", 1);
+    for (let index = 0; index < 120; index += 1) await work.run(`npm test part-${index}`);
+    const [receipt] = await consolidateSession(ledger, { session: "session-1" });
+    expect(receipt?.fields.verification).toHaveLength(50);
+    expect(receipt?.fields.verification?.map((item) => item.command)).toEqual(expect.arrayContaining(["npm test failing", "npm test part-119"]));
+    expect(receipt?.truth).toMatchObject({ status: "unverified", reason: "No passing check was observed for this work." });
+  });
+
+  it("does not let an old check confirm a newer edit once part of the conversation expired", async () => {
+    const time = new TestTime();
+    const ledger = await openTestLedger({ now: time.now });
+    const work = session(ledger, time, "run-1");
+    await work.edit("src/old/a.ts", "src/old/b.ts");
+    await consolidateSession(ledger, { session: "session-1" });
+    time.advance(100 * 86_400_000);
+    await maintainLedger(ledger, { activityDays: 90 });
+    await work.edit("src/new/a.ts", "src/new/b.ts");
+    await work.run("npm test");
+    await consolidateSession(ledger, { session: "session-1" });
+    const shown = async () => (await ledger.records({ path: "src/new/a.ts" })).items.map((record) => [record.truth.status, (record as LedgerReceipt).fields.outcome]);
+    expect(await shown()).toEqual([["confirmed", "completed"]]);
+    await work.edit("src/new/a.ts");
+    await consolidateSession(ledger, { session: "session-1" });
+    expect(await shown()).toEqual([["unverified", "attempted"]]);
+  });
+
+  it("leaves what a person or an agent corrected, and only adds the news that it landed", async () => {
+    const time = new TestTime();
+    const ledger = await openTestLedger({ now: time.now });
+    const work = session(ledger, time, "run-1");
+    await work.ask("Try it");
+    await work.edit("src/a/one.ts", "src/a/wrong.ts");
+    await work.commit("1".repeat(40), "Try it", ["src/a/one.ts", "src/a/wrong.ts"]);
+    const [receipt] = await consolidateSession(ledger, { session: "session-1" });
+    const shown = async () => {
+      await consolidateSession(ledger, { session: "session-1" });
+      const { outcome, files, areas, request } = (await ledger.record(receipt!.id))!.fields as LedgerReceipt["fields"];
+      return { outcome, files, areas, request };
+    };
+    await annotateReceipt(ledger, { origin: agent, outcome: "attempted", why: ["It does not work yet"] }, receipt!.id);
+    await ledger.revise(receipt!.id, { files: ["src/a/one.ts"], areas: ["core"], request: "Make it work" }, { origin: human });
+    const corrected = { outcome: "attempted", files: ["src/a/one.ts"], areas: ["core"], request: "Make it work" };
+    expect(await shown()).toEqual(corrected);
+    // It reached the main branch after that was said.
+    await work.recorder.pullRequest({ url: "https://example.com/pull/1", state: "merged" });
+    expect(await shown()).toEqual({ ...corrected, outcome: "landed" });
+    // Someone who takes that back knew about it.
+    await ledger.revise(receipt!.id, { outcome: "attempted" }, { origin: human });
+    expect(await shown()).toEqual(corrected);
+    await ledger.revise(receipt!.id, { outcome: "abandoned" }, { origin: human });
+    expect((await shown()).outcome).toBe("abandoned");
+    // Handing a field back lets consolidation fill it in again.
+    await ledger.revise(receipt!.id, { authored: [] }, { origin: human });
+    expect(await shown()).toEqual({ outcome: "landed", files: ["src/a/one.ts", "src/a/wrong.ts"], areas: ["a"], request: "Try it" });
+  });
+
+  it("keeps a title someone chose when two computers wrote the receipt separately", async () => {
+    const time = new TestTime();
+    const [host, one, two] = [await openTestLedger({ now: time.now }), await openTestLedger({ now: time.now, numbering: false }), await openTestLedger({ now: time.now, numbering: false })];
+    const commit = { sha: "c".repeat(40), subject: "wip", files: modified("src/a.ts"), at: new Date(time.now()).toISOString() };
+    for (const [ledger, name] of [[one, "one"], [two, "two"]] as const) {
+      const recorder = new LedgerRecorder(ledger, { origin: { ...agent, session: name, thread: name } });
+      if (ledger === one) await recorder.edit({ files: commit.files, at: "2026-12-01T08:00:00Z" });
+      await recorder.commits([commit]);
+      await consolidateSession(ledger, { session: name });
+    }
+    const [receipt] = await one.recordsForCommit(commit.sha);
+    time.advance(1_000);
+    await one.revise(receipt!.id, { title: "Retry uploads that time out" }, { origin: human });
+    for (let round = 0; round < 2; round += 1) {
+      for (const ledger of [one, two, one]) await syncLedger(ledger, localTransport(host));
+      await consolidateSession(two, { session: "two" });
+      await consolidateSession(one, { session: "one" });
+    }
+    for (const ledger of [one, two]) expect(await ledger.recordsForCommit(commit.sha)).toMatchObject([{ id: receipt!.id, conflicts: [], fields: { title: "Retry uploads that time out" } }]);
+  });
+
+  it.each(["invalidated", "reverted", "superseded"] as const)("says once that a receipt took another's place, even when it is %s later", async (status) => {
+    const time = new TestTime();
+    const [host, one, two] = [await openTestLedger({ now: time.now }), await openTestLedger({ now: time.now, numbering: false }), await openTestLedger({ now: time.now, numbering: false })];
+    const recorder = (ledger: Ledger, name: string): LedgerRecorder => new LedgerRecorder(ledger, { origin: { ...agent, session: name, thread: name } });
+    await recorder(one, "one").edit({ files: modified("src/a.ts") });
+    await consolidateSession(one, { session: "one" });
+    time.advance(1_000);
+    const commit = { sha: "c".repeat(40), subject: "Change it", files: modified("src/a.ts"), at: new Date(time.now()).toISOString() };
+    await recorder(one, "one").commits([commit]);
+    const [own] = await consolidateSession(one, { session: "one" });
+    await recorder(two, "two").commits([commit]);
+    await consolidateSession(two, { session: "two" });
+    for (const ledger of [one, two, one]) await syncLedger(ledger, localTransport(host));
+    await one.assess(own!.id, { status, reason: "It was wrong", origin: human });
+    const last = await one.store.last();
+    for (let round = 0; round < 5; round += 1) await consolidateSession(one, { session: "one" });
+    expect(await one.store.last()).toBe(last);
+  });
+
+  it("does not leave a receipt behind for work that became part of other work", async () => {
+    const time = new TestTime();
+    const ledger = await openTestLedger({ now: time.now });
+    await session(ledger, time, "run-1").edit("src/one/a.ts", "src/one/b.ts");
+    await session(ledger, time, "run-1").run("npm test");
+    await session(ledger, time, "run-2").edit("src/two/a.ts", "src/two/b.ts", "src/two/c.ts");
+    const origin = { ...agent, run: "run-3" };
+    await annotateReceipt(ledger, { origin, title: "Explained", why: ["Because"] });
+    await session(ledger, time, "run-3").edit("src/three/a.ts", "src/three/b.ts");
+    expect(await consolidateSession(ledger, { session: "session-1" })).toHaveLength(3);
+    // One commit takes all three.
+    await session(ledger, time, "run-3").commit("1".repeat(40), "Everything", ["one/a", "one/b", "two/a", "two/b", "two/c", "three/a", "three/b"].map((name) => `src/${name}.ts`));
+    await consolidateSession(ledger, { session: "session-1" });
+    const { items } = await ledger.records({ inForce: true });
+    // The receipt that explains something is the one that goes on.
+    expect(items).toMatchObject([{ fields: { title: "Explained", commits: ["1".repeat(40)], why: [{ text: "Because" }] } }]);
+    expect((await ledger.records({ status: ["superseded"] })).items.map((record) => record.truth.reason)).toEqual(Array.from({ length: 2 }, () => "Its edits are part of this work."));
+    // Someone disagrees, and that is the end of it.
+    await ledger.assess((await ledger.records({ status: ["superseded"] })).items[0]!.id, { status: "confirmed", reason: "It is worth keeping", origin: human });
+    const last = await ledger.store.last();
+    for (let round = 0; round < 2; round += 1) await consolidateSession(ledger, { session: "session-1" });
+    expect(await ledger.store.last()).toBe(last);
+  });
+
+  it("keeps what someone explained in a receipt whose work went into another one", async () => {
+    const time = new TestTime();
+    const ledger = await openTestLedger({ now: time.now });
+    const names = ["one", "two"] as const;
+    for (const name of names) {
+      await annotateReceipt(ledger, { origin: { ...agent, run: name }, title: name, decisions: [`Decided in ${name}`] });
+      await session(ledger, time, name).edit(`src/${name}/a.ts`, `src/${name}/b.ts`);
+    }
+    await consolidateSession(ledger, { session: "session-1" });
+    await session(ledger, time, "two").commit("1".repeat(40), "Both", names.flatMap((name) => [`src/${name}/a.ts`, `src/${name}/b.ts`]));
+    await consolidateSession(ledger, { session: "session-1" });
+    expect((await ledger.records({ inForce: true })).items.map((record) => record.truth.status).sort()).toEqual(["partially-superseded", "unverified"]);
+    const { text } = await buildBriefing(ledger, { task: "Change one and two", files: ["src/one/a.ts"] });
+    expect(text).toContain("Decided in one");
+    expect(text).toContain("Decided in two");
+    expect(text).not.toContain("not finished");
+  });
+
+  it("lets one receipt stand for two commits that two computers put into it", async () => {
+    const time = new TestTime();
+    const [host, one, two] = [await openTestLedger({ now: time.now }), await openTestLedger({ now: time.now, numbering: false }), await openTestLedger({ now: time.now, numbering: false })];
+    const everyone = async (): Promise<void> => {
+      for (const ledger of [one, two, one]) await syncLedger(ledger, localTransport(host));
+    };
+    await session(one, time, "run-1").edit("src/a/one.ts", "src/a/two.ts");
+    await consolidateSession(one, { session: "session-1" });
+    await everyone();
+    await session(one, time, "run-1").commit("1".repeat(40), "First", ["src/a/one.ts"]);
+    await session(two, time, "run-1").commit("2".repeat(40), "Second", ["src/a/two.ts"]);
+    for (const ledger of [one, two]) await consolidateSession(ledger, { session: "session-1" });
+    for (let round = 0; round < 2; round += 1) {
+      await everyone();
+      for (const ledger of [one, two]) await consolidateSession(ledger, { session: "session-1" });
+    }
+    await everyone();
+    const both = await host.recordsForCommit("1".repeat(40));
+    expect(both).toMatchObject([{ conflicts: [], fields: { commits: expect.arrayContaining(["1".repeat(40), "2".repeat(40)]), files: expect.arrayContaining(["src/a/one.ts", "src/a/two.ts"]) } }]);
+    const last = await host.store.last();
+    for (const ledger of [one, two]) await consolidateSession(ledger, { session: "session-1" });
+    await everyone();
+    expect(await host.store.last()).toBe(last);
+  });
+
+  it("gives work that is separate again a receipt of its own", async () => {
+    const time = new TestTime();
+    const ledger = await openTestLedger({ now: time.now });
+    await session(ledger, time, "run-1").edit("src/one/a.ts", "src/one/b.ts");
+    await session(ledger, time, "run-2").edit("src/two/a.ts", "src/two/b.ts", "src/two/c.ts");
+    const inForce = async (): Promise<readonly (readonly string[])[]> => (await ledger.records({ inForce: true, order: "oldest" })).items.map((record) => [...(record.fields.files ?? [])].sort());
+    const [one, two] = [["src/one/a.ts", "src/one/b.ts"], ["src/two/a.ts", "src/two/b.ts", "src/two/c.ts"]];
+    await consolidateSession(ledger, { session: "session-1" });
+    expect(await inForce()).toHaveLength(2);
+    await consolidateSession(ledger, { session: "session-1", maxOpenReceipts: 1 });
+    expect(await inForce()).toEqual([[...one!, ...two!]]);
+    for (let round = 0; round < 2; round += 1) {
+      await consolidateSession(ledger, { session: "session-1" });
+      expect(await inForce()).toEqual(expect.arrayContaining([one, two]));
+      expect(await inForce()).toHaveLength(2);
+    }
+  });
+
+  it("still learns that work landed after the edits behind it expired", async () => {
+    const day = 86_400_000;
+    const time = new TestTime();
+    const ledger = await openTestLedger({ now: time.now });
+    const work = session(ledger, time, "run-1");
+    await work.edit("src/a/one.ts", "src/a/two.ts");
+    time.advance(day);
+    await work.edit("src/a/three.ts");
+    await work.recorder.pullRequest({ url: "https://example.com/pull/1", state: "open" });
+    await work.commit("1".repeat(40), "First", ["src/a/one.ts"]);
+    await consolidateSession(ledger, { session: "session-1" });
+    time.advance(89.5 * day);
+    expect(await maintainLedger(ledger, { activityDays: 90 })).toMatchObject({ expiredActivity: 1 });
+    await work.recorder.pullRequest({ url: "https://example.com/pull/1", state: "merged" });
+    await consolidateSession(ledger, { session: "session-1" });
+    expect((await ledger.recordsForCommit("1".repeat(40)))[0]?.fields).toMatchObject({ outcome: "landed", files: ["src/a/one.ts"], activity: { edits: 1, files: 1 } });
+    // A commit says which files are its own, however much of the work is gone.
+    await work.commit("2".repeat(40), "Second", ["src/a/three.ts"]);
+    await consolidateSession(ledger, { session: "session-1" });
+    expect((await ledger.recordsForCommit("2".repeat(40)))[0]?.fields.files).toEqual(["src/a/three.ts"]);
+  });
+
+  it("knows that the first thing it recorded is gone, even when that happened later", async () => {
+    const time = new TestTime();
+    const ledger = await openTestLedger({ now: time.now });
+    const work = session(ledger, time, "run-1");
+    await work.edit("src/a/recorded-first.ts");
+    time.advance(86_400_000);
+    for (let index = 0; index < 12; index += 1) await work.edit(`src/a/${index}.ts`);
+    await work.recorder.edit({ files: modified("src/a/reported-late.ts"), at: "2026-11-30T00:00:00Z" });
+    const files = async (): Promise<readonly string[] | undefined> => (await consolidateSession(ledger, { session: "session-1" }))[0]?.fields.files;
+    expect(await files()).toHaveLength(14);
+    time.advance(89.5 * 86_400_000);
+    expect(await maintainLedger(ledger, { activityDays: 90 })).toMatchObject({ expiredActivity: 1 });
+    await work.edit("src/a/new.ts");
+    expect(await files()).toHaveLength(15);
+  });
+
+  it("goes by when a check began, also when two runs of it overlap", async () => {
+    const time = new TestTime();
+    const ledger = await openTestLedger({ now: time.now });
+    const work = session(ledger, time, "run-1");
+    time.advance(60_000);
+    await work.edit("src/a.ts");
+    await work.recorder.command({ text: "npm test", exitCode: 0, durationMs: 500 });
+    time.advance(1_000);
+    await work.recorder.command({ text: "npm test", exitCode: 1, durationMs: 50_000 });
+    expect((await consolidateSession(ledger, { session: "session-1" }))[0]?.truth.status).toBe("confirmed");
+  });
+
+  it("does not take a later pull request for one that a commit on the main branch went into", async () => {
+    const time = new TestTime();
+    const ledger = await openTestLedger({ now: time.now });
+    const work = session(ledger, time, "run-1", "main");
+    await work.edit("src/a.ts");
+    await work.commit("1".repeat(40), "Straight to main", ["src/a.ts"]);
+    await work.recorder.pullRequest({ url: "https://example.com/pull/1", state: "open" });
+    expect((await consolidateSession(ledger, { session: "session-1" }))[0]?.fields).toMatchObject({ outcome: "landed" });
+    expect((await ledger.recordsForCommit("1".repeat(40)))[0]?.fields.pullRequests).toBeUndefined();
+  });
+
+  it("completes a receipt that another computer wrote from its own record of the commit", async () => {
+    const time = new TestTime();
+    const [host, one, two] = [await openTestLedger({ now: time.now }), await openTestLedger({ now: time.now, numbering: false }), await openTestLedger({ now: time.now, numbering: false })];
+    const work = session(one, time, "run-1");
+    await work.ask("Do it");
+    await work.edit("src/a.ts");
+    await work.run("npm test");
+    const commit = { sha: "1".repeat(40), subject: "Do it", files: modified("src/a.ts"), at: new Date(time.now()).toISOString() };
+    await work.recorder.commits([commit]);
+    time.advance(1_000);
+    await session(two, time, "run-1").recorder.commits([commit]);
+    await consolidateSession(two, { session: "session-1" });
+    for (const ledger of [two, one]) await syncLedger(ledger, localTransport(host));
+    await consolidateSession(one, { session: "session-1" });
+    expect(await one.recordsForCommit(commit.sha)).toMatchObject([{ fields: { request: "Do it", activity: { edits: 1 }, verification: [{ outcome: "passed" }] }, truth: { status: "confirmed" } }]);
+  });
+
+  it("checks the files that someone said the work is about", async () => {
+    const time = new TestTime();
+    const ledger = await openTestLedger({ now: time.now });
+    const work = session(ledger, time, "run-1");
+    await work.edit("src/a/one.ts", "src/a/unrelated.ts");
+    const [receipt] = await consolidateSession(ledger, { session: "session-1" });
+    await ledger.revise(receipt!.id, { files: ["src/a/one.ts"] }, { origin: human });
+    await work.run("npm test");
+    await work.edit("src/a/unrelated.ts");
+    expect((await consolidateSession(ledger, { session: "session-1" }))[0]?.truth.status).toBe("confirmed");
+    await work.edit("src/a/one.ts");
+    const [edited] = await consolidateSession(ledger, { session: "session-1" });
+    expect(edited?.truth.status).toBe("unverified");
+    expect(edited?.fields.verification).toBeUndefined();
+  });
+
+  it("shows the latest run when two computers saw different ones", async () => {
+    const time = new TestTime();
+    const [one, two] = [await openTestLedger({ now: time.now }), await openTestLedger({ now: time.now })];
+    const runs: string[] = [];
+    for (const exitCode of [1, 0]) {
+      runs.push((await new LedgerRecorder(one, { origin: agent }).command({ text: "npm test", exitCode }))!);
+      time.advance(60_000);
+    }
+    const receipt = await one.addReceipt({ title: "Work", outcome: "completed", origin: agent });
+    await applyPage(two, await readPage(one));
+    const at = (minutes: number): string => new Date(Date.parse("2026-12-01T09:00:00Z") + minutes * 60_000).toISOString();
+    await one.revise(receipt.id, { editedAt: at(-1), verification: [{ command: "npm test", outcome: "failed", at: at(0), activity: runs[0]! }] }, { origin: agent });
+    await two.revise(receipt.id, { editedAt: at(-1), verification: [{ command: "npm test", outcome: "passed", at: at(1), activity: runs[1]! }] }, { origin: agent });
+    await applyPage(one, await readPage(two));
+    expect(await one.record(receipt.id)).toMatchObject({ conflicts: [], fields: { verification: [{ outcome: "passed" }] }, truth: { status: "confirmed" } });
+    // Whoever writes that an edit came later takes the check back with it.
+    expect((await one.revise(receipt.id, { editedAt: at(2) }, { origin: agent })).truth.status).toBe("unverified");
+  });
+
+  it("leaves the receipt of a commit it only saw to the conversation that made it", async () => {
+    const time = new TestTime();
+    const ledger = await openTestLedger({ now: time.now });
+    const commit = { sha: "1".repeat(40), subject: "Do it", files: modified("src/a.ts"), at: new Date(time.now()).toISOString() };
+    const mine = new LedgerRecorder(ledger, { origin: { ...agent, session: "mine" } });
+    const theirs = new LedgerRecorder(ledger, { origin: { ...agent, session: "theirs" } });
+    await mine.edit({ files: commit.files });
+    await mine.command({ text: "npm test", exitCode: 0 });
+    time.advance(1_000);
+    await mine.commits([{ ...commit, at: new Date(time.now()).toISOString() }]);
+    const [receipt] = await consolidateSession(ledger, { session: "mine" });
+    await theirs.commits([commit]);
+    time.advance(5_000);
+    await theirs.command({ text: "npm run build", exitCode: 1 });
+    expect(await consolidateSession(ledger, { session: "theirs" })).toEqual([receipt]);
+  });
+
+  it("takes back a check when an edit turns up that was made while it ran", async () => {
+    const time = new TestTime();
+    const ledger = await openTestLedger({ now: time.now });
+    const work = session(ledger, time, "run-1");
+    await work.edit("src/a/one.ts");
+    time.advance(86_400_000);
+    await work.edit("src/a/two.ts");
+    const during = new Date(time.now() + 30_000).toISOString();
+    time.advance(60_000);
+    await work.recorder.command({ text: "npm test", exitCode: 0, durationMs: 59_000 });
+    expect((await consolidateSession(ledger, { session: "session-1" }))[0]?.truth.status).toBe("confirmed");
+    // Part of the conversation is gone here, so this computer cannot say anything else about it.
+    time.advance(89.5 * 86_400_000);
+    expect(await maintainLedger(ledger, { activityDays: 90 })).toMatchObject({ expiredActivity: 1 });
+    await work.recorder.edit({ files: modified("src/a/two.ts"), at: during });
+    const [receipt] = await consolidateSession(ledger, { session: "session-1" });
+    expect(receipt).toMatchObject({ truth: { status: "unverified" }, fields: { outcome: "attempted", files: ["src/a/one.ts", "src/a/two.ts"], editedAt: during } });
+    expect(receipt?.fields.verification).toBeUndefined();
+  });
+
+  it("keeps the request a receipt is named after once it expired", async () => {
+    const time = new TestTime();
+    const ledger = await openTestLedger({ now: time.now });
+    const work = session(ledger, time, "run-1");
+    await work.ask("Make uploads retry");
+    time.advance(86_400_000);
+    await work.edit("src/a.ts");
+    await consolidateSession(ledger, { session: "session-1" });
+    time.advance(89.5 * 86_400_000);
+    expect(await maintainLedger(ledger, { activityDays: 90 })).toMatchObject({ expiredActivity: 1 });
+    await work.ask("And something else");
+    await work.edit("src/a.ts", "src/b.ts");
+    expect((await consolidateSession(ledger, { session: "session-1" }))[0]?.fields).toMatchObject({ title: "Make uploads retry", request: "Make uploads retry", files: ["src/a.ts", "src/b.ts"] });
+  });
+
+  it("believes whoever says that work is not done, even if they only repeat what was there", async () => {
+    for (const outcome of ["attempted", "abandoned"] as const) {
+      const time = new TestTime();
+      const [one, two] = [await openTestLedger({ now: time.now }), await openTestLedger({ now: time.now, numbering: false })];
+      const everyone = async (): Promise<void> => {
+        for (let round = 0; round < 2; round += 1) await syncLedger(two, localTransport(one));
+      };
+      await session(one, time, "run-1").edit("src/a.ts");
+      const [receipt] = await consolidateSession(one, { session: "session-1" });
+      await everyone();
+      await one.revise(receipt!.id, { outcome }, { origin: human });
+      await session(two, time, "run-1").commit("1".repeat(40), "Commit", ["src/a.ts"]);
+      await consolidateSession(two, { session: "session-1" });
+      await everyone();
+      await consolidateSession(two, { session: "session-1" });
+      expect(await two.record(receipt!.id)).toMatchObject({ conflicts: [], fields: { outcome, commits: ["1".repeat(40)] } });
+      await session(two, time, "run-1").recorder.pullRequest({ url: "https://example.com/pull/1", state: "merged" });
+      await consolidateSession(two, { session: "session-1" });
+      expect(((await two.record(receipt!.id)) as LedgerReceipt).fields.outcome).toBe(outcome === "abandoned" ? "abandoned" : "landed");
+    }
+  });
+
+  it("finds its receipts again in a conversation with hundreds of them", { timeout: 30_000 }, async () => {
+    const time = new TestTime();
+    const ledger = await openTestLedger({ now: time.now });
+    const recorder = new LedgerRecorder(ledger, { origin: { ...agent, branch: "topic" } });
+    const count = 520;
+    for (let index = 0; index < count; index += 1) {
+      await recorder.edit({ files: modified(`src/a${index}/x.ts`) });
+      time.advance(1_000);
+      await recorder.commits([{ sha: String(index).padStart(40, "0"), subject: `Commit ${index}`, files: modified(`src/a${index}/x.ts`), at: new Date(time.now()).toISOString() }]);
+      time.advance(1_000);
+    }
+    expect(await consolidateSession(ledger, { session: "session-1" })).toHaveLength(count);
+    const last = await ledger.store.last();
+    expect(await consolidateSession(ledger, { session: "session-1" })).toHaveLength(count);
+    expect(await ledger.store.last()).toBe(last);
   });
 
   it("marks reverted work as reverted, and brings it back when the revert is reverted", async () => {

@@ -127,6 +127,32 @@ describe("sync", () => {
     expect(await host.record(id)).toMatchObject({ conflicts: [], fields: { title: "Laptop title" }, label: "R1" });
   });
 
+  it("knows what was already merged when two computers merged it separately", async () => {
+    const time = new TestTime();
+    const step = async <T>(work: Promise<T>): Promise<T> => {
+      const result = await work;
+      time.advance(1_000);
+      return result;
+    };
+    const one = await openTestLedger({ now: time.now });
+    const two = await openTestLedger({ now: time.now });
+    const record = await step(one.addReceipt(receipt("Draft", { areas: ["first"] })));
+    const exchange = async (): Promise<void> => {
+      for (const [from, to] of [[one, two], [two, one]] as const) await applyPage(to, await readPage(from));
+    };
+    await exchange();
+    await step(one.revise(record.id, { title: "Chosen", areas: ["second"] }, { origin: human }));
+    await step(two.revise(record.id, { tags: ["tag"] }, { origin: agent }));
+    await exchange();
+    // Both go on from the same two revisions. Only one of them changes what the other had kept.
+    await step(one.revise(record.id, { title: "Chosen again", areas: ["third"] }, { origin: human }));
+    await step(two.revise(record.id, { why: [{ text: "Because", basis: "authored" }] }, { origin: agent }));
+    await exchange();
+    for (const ledger of [one, two]) {
+      expect(await ledger.record(record.id)).toMatchObject({ conflicts: [], fields: { title: "Chosen again", areas: ["third"], tags: ["tag"], why: [{ text: "Because" }] } });
+    }
+  });
+
   it("shares settings, and lets the later of two concurrent choices win", async () => {
     const time = new TestTime();
     const host = await openTestLedger({ now: time.now });

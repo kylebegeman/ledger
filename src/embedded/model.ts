@@ -128,10 +128,13 @@ export interface LedgerAlternative {
 export interface LedgerVerificationResult {
   readonly command: string;
   readonly outcome: LedgerCommandOutcome;
+  /** When the run began. */
   readonly at?: string;
   /** The activity that observed the run. Without one the result is only a claim. */
   readonly activity?: string;
   readonly commit?: string;
+  /** How often it failed during this work before it passed. */
+  readonly failures?: number;
 }
 
 export interface LedgerEvidenceRef {
@@ -204,10 +207,23 @@ export interface LedgerReceiptFields extends LedgerRecordFieldsBase {
   readonly release?: string;
   readonly startedAt?: string;
   readonly completedAt?: string;
+  /** When the last edit was made. Checks that ran before it do not count. */
+  readonly editedAt?: string;
   /** How much recorded activity this receipt consolidates. */
-  readonly activity?: { readonly edits: number; readonly commands: number; readonly files: number };
-  /** True while the title is the one consolidation wrote. */
-  readonly draftTitle?: boolean;
+  readonly activity?: LedgerReceiptActivity;
+  /**
+   * Fields somebody wrote that consolidation would otherwise fill in. Ledger
+   * keeps this list, and consolidation leaves what is on it alone.
+   */
+  readonly authored?: readonly string[];
+}
+
+export interface LedgerReceiptActivity {
+  readonly edits: number;
+  readonly commands: number;
+  readonly files: number;
+  readonly additions?: number;
+  readonly deletions?: number;
 }
 
 export const ledgerKnowledgeTypes = ["decision", "constraint", "lesson", "fact", "regression"] as const;

@@ -11,6 +11,7 @@ import {
   type LedgerRelation,
   type LedgerTruthStatus,
 } from "./model.js";
+import { isConsolidator, isObservedField, joinChecks, observedOutcome } from "./receipt.js";
 import type { LedgerIndexRow } from "./store.js";
 import { tokenize } from "./text.js";
 
@@ -145,65 +146,77 @@ const settledFields: Readonly<Record<string, (values: readonly unknown[], revisi
   origin: (_values, revisions) => (revisions[0] as RevisionEvent).body.fields.origin,
   startedAt: (values) => [...(values as readonly string[])].sort()[0],
   completedAt: (values) => [...(values as readonly string[])].sort().at(-1),
+  editedAt: (values) => [...(values as readonly string[])].sort().at(-1),
+  activity: (values) =>
+    (values as readonly Readonly<Record<string, number>>[]).reduce((most, counts) =>
+      Object.fromEntries([...new Set([...Object.keys(most), ...Object.keys(counts)])].map((name) => [name, Math.max(most[name] ?? 0, counts[name] ?? 0)])),
+    ),
 };
 
 const outcomeOrder: readonly unknown[] = ["attempted", "completed", "landed", "abandoned"];
 
 /**
- * Two computers can each consolidate one conversation. What Ledger wrote there
- * gives way to what a person or an agent wrote, and between two of its own
- * values the work that got further counts, or the later title.
+ * Whether somebody chose the value a revision gives a field. Two computers can
+ * each consolidate one conversation, and what Ledger filled in there gives way
+ * to what a person or an agent wrote. Between two of its own values the work
+ * that got further counts, or the later title.
  */
-function isOwnWriting({ body }: RevisionEvent): boolean {
-  if (body.by) return body.by.actor.kind === "tool" && body.by.actor.name === "ledger";
-  return body.parents.length === 0 && "draftTitle" in body.fields && body.fields.draftTitle === true;
+function isWritten({ body }: RevisionEvent, name: string): boolean {
+  if (body.kind === "knowledge") return true;
+  if (isObservedField(name)) return body.fields.authored?.includes(name) === true;
+  return body.by === undefined || !isConsolidator(body.by);
 }
 
 function mergeHeads(
   revisions: readonly RevisionEvent[],
   heads: readonly RevisionEvent[],
+  depth = 0,
 ): { readonly fields: LedgerRecordFields; readonly conflicts: readonly LedgerFieldConflict[] } {
-  const [firstHead, ...others] = heads;
-  if (!firstHead) return { fields: (revisions.at(-1) as RevisionEvent).body.fields, conflicts: [] };
-  if (others.length === 0) return { fields: firstHead.body.fields, conflicts: [] };
-  const valueIn = (event: RevisionEvent | undefined, name: string): unknown => (event?.body.fields as unknown as Record<string, unknown> | undefined)?.[name];
-  const base = commonAncestor(revisions, heads);
-  const names = new Set([...heads, ...(base ? [base] : [])].flatMap((event) => Object.keys(event.body.fields)));
+  if (heads.length === 1) return { fields: (heads[0] as RevisionEvent).body.fields, conflicts: [] };
+  const valueIn = (event: RevisionEvent, name: string): unknown => (event.body.fields as unknown as Readonly<Record<string, unknown>>)[name];
+  const ancestors = commonAncestors(revisions, heads);
+  // Computers that merged the same two revisions separately have both in common, so what they started from is those merged.
+  const shared = depth < maxMergeDepth && ancestors.length > 0 ? mergeHeads(revisions, ancestors, depth + 1).fields : ancestors.at(-1)?.body.fields;
+  const base = shared as unknown as Readonly<Record<string, unknown>> | undefined;
+  const chosenBefore = (name: string): boolean => (base?.authored as readonly string[] | undefined)?.includes(name) === true;
+  const names = new Set([...heads.map((event) => event.body.fields), ...(base ? [base] : [])].flatMap((fields) => Object.keys(fields)));
   const fields: Record<string, unknown> = {};
   const conflicts: LedgerFieldConflict[] = [];
   for (const name of [...names].sort()) {
-    const original = valueIn(base, name);
+    const original = base?.[name];
     const settle = settledFields[name];
+    // Saying again what Ledger had filled in makes it theirs.
+    const claimed = (head: RevisionEvent): boolean => isObservedField(name) && head.body.kind === "receipt" && isWritten(head, name) && !chosenBefore(name);
+    const changed = heads.filter((head) => !same(valueIn(head, name), original) || claimed(head));
     if (settle) {
-      const present = [original, ...heads.map((head) => valueIn(head, name))].filter((value) => value !== undefined);
+      const present = (changed.length > 0 ? changed.map((head) => valueIn(head, name)) : [original]).filter((value) => value !== undefined);
       if (present.length > 0) fields[name] = settle(present, revisions);
       continue;
     }
-    const changed = heads.filter((head) => !same(valueIn(head, name), original));
-    const written = changed.filter((head) => !isOwnWriting(head));
+    const written = changed.filter((head) => isWritten(head, name));
+    const deciding = written.length > 0 ? written : changed;
     // Latest first, each value once.
     const choices = new Map<string, RevisionEvent>();
-    for (const head of [...(written.length > 0 ? written : changed)].sort((left, right) => compareEvents(right, left))) {
+    for (const head of [...deciding].sort((left, right) => compareEvents(right, left))) {
       const value = valueIn(head, name);
       const key = value === undefined ? "" : canonicalJson(value);
       if (!choices.has(key)) choices.set(key, head);
     }
     const distinct = [...choices.values()];
-    const lists = changed.map((head) => valueIn(head, name));
+    const lists = deciding.map((head) => valueIn(head, name));
     if (distinct.length === 0) {
       fields[name] = original;
     } else if (lists.every((value) => same(value, lists[0]))) {
       fields[name] = lists[0];
     } else if (lists.every((value) => value === undefined || Array.isArray(value))) {
-      fields[name] = mergeLists(original as readonly unknown[] | undefined, [...changed].sort(compareEvents).map((head) => valueIn(head, name) as readonly unknown[] | undefined));
+      fields[name] = mergeLists(original as readonly unknown[] | undefined, [...deciding].sort(compareEvents).map((head) => valueIn(head, name) as readonly unknown[] | undefined));
     } else {
       fields[name] = valueIn(distinct[0], name);
       if (written.length === 0) {
         if (name === "outcome") fields[name] = distinct.map((head) => valueIn(head, name)).sort((left, right) => outcomeOrder.indexOf(right) - outcomeOrder.indexOf(left))[0];
         continue;
       }
-      // Counts and the draft marker follow the observed work and are not a disagreement.
-      if (distinct.length === 1 || name === "activity" || name === "draftTitle") continue;
+      if (distinct.length === 1) continue;
       conflicts.push({
         field: name,
         values: distinct.slice(0, maxShownValues).map((head) => ({
@@ -215,11 +228,15 @@ function mergeHeads(
       });
     }
   }
+  if (fields.verification) fields.verification = joinChecks(fields.verification as LedgerReceiptFields["verification"] ?? [], fields.editedAt as string | undefined);
   return {
     fields: Object.fromEntries(Object.entries(fields).filter(([, value]) => value !== undefined)) as unknown as LedgerRecordFields,
     conflicts,
   };
 }
+
+/** Merges of merges looked through to find what concurrent revisions started from. Honest histories need one or two. */
+const maxMergeDepth = 20;
 
 /** More competing values than anyone would read through. */
 const maxShownValues = 20;
@@ -257,22 +274,33 @@ function same(left: unknown, right: unknown): boolean {
 }
 
 /**
- * The latest revision that every head descends from. Each revision collects
- * which heads reach it, so the work grows with revisions times heads over 32,
- * and not with every path between them.
+ * The latest revisions that every head descends from, oldest first. Each
+ * revision collects which heads reach it, so the work grows with revisions
+ * times heads over 32, and not with every path between them.
  */
-function commonAncestor(revisions: readonly RevisionEvent[], heads: readonly RevisionEvent[]): RevisionEvent | undefined {
+function commonAncestors(revisions: readonly RevisionEvent[], heads: readonly RevisionEvent[]): readonly RevisionEvent[] {
   const width = Math.ceil(heads.length / 32);
   const byId = new Map(revisions.map((event) => [event.id, event]));
   const reached = new Map<string, Uint32Array>();
-  const waiting = new Map<string, number>();
-  for (const { body } of revisions) for (const parent of new Set(body.parents)) waiting.set(parent, (waiting.get(parent) ?? 0) + 1);
-  const ready = [...heads];
   for (const [index, head] of heads.entries()) {
     const bits = new Uint32Array(width);
     bits[index >> 5] = 1 << (index & 31);
     reached.set(head.id, bits);
   }
+  // Only count parents named by revisions the heads descend from: the others never get their turn.
+  const waiting = new Map<string, number>();
+  const visited = new Set<string>();
+  for (const queue = [...heads]; queue.length > 0; ) {
+    const event = queue.pop() as RevisionEvent;
+    if (visited.has(event.id)) continue;
+    visited.add(event.id);
+    for (const id of new Set(event.body.parents)) {
+      waiting.set(id, (waiting.get(id) ?? 0) + 1);
+      const parent = byId.get(id);
+      if (parent) queue.push(parent);
+    }
+  }
+  const ready = heads.filter((head) => !waiting.has(head.id));
   // An id is a hash of its parents' ids, so there are no circles and every revision gets its turn.
   for (let event = ready.pop(); event !== undefined; event = ready.pop()) {
     const own = reached.get(event.id) as Uint32Array;
@@ -289,10 +317,9 @@ function commonAncestor(revisions: readonly RevisionEvent[], heads: readonly Rev
   }
   const all = new Uint32Array(width);
   for (let index = 0; index < heads.length; index += 1) (all[index >> 5] as number) |= 1 << (index & 31);
-  return [...revisions].reverse().find((event) => {
-    const bits = reached.get(event.id);
-    return bits !== undefined && bits.every((word, index) => word === all[index]);
-  });
+  const common = revisions.filter((event) => reached.get(event.id)?.every((word, index) => word === all[index]));
+  const older = new Set(common.flatMap((event) => event.body.parents));
+  return common.filter((event) => !older.has(event.id));
 }
 
 const relationStatus: Partial<Record<LedgerRelation["type"], LedgerTruthStatus>> = {
@@ -450,14 +477,10 @@ function baseTruth(record: FoldedRecord): LedgerTruth {
   const by = record.fields.origin;
   if (record.kind === "receipt") {
     const fields = record.fields as LedgerReceiptFields;
-    const observed = (fields.verification ?? []).filter((item) => item.activity !== undefined);
     if (fields.outcome === "completed" || fields.outcome === "landed") {
-      if (observed.some((item) => item.outcome === "failed")) {
-        return { status: "unverified", reason: "Its latest recorded checks include a failure.", since, by };
-      }
-      if (observed.some((item) => item.outcome === "passed")) {
-        return { status: "confirmed", reason: "Its checks were observed passing.", since, by };
-      }
+      const checks = observedOutcome(fields);
+      if (checks === "failed") return { status: "unverified", reason: "Its latest recorded checks include a failure.", since, by };
+      if (checks === "passed") return { status: "confirmed", reason: "Its checks were observed passing.", since, by };
     }
     return { status: "unverified", reason: "No passing check was observed for this work.", since, by };
   }
@@ -528,7 +551,6 @@ export function recordIndexRow(record: LedgerRecord): LedgerIndexRow {
     for (const commit of receipt.commits ?? []) terms.add(`commit:${commit}`);
     if ((receipt.followUps ?? []).some((item) => !item.done)) terms.add("open-work");
     if ((receipt.failedApproaches ?? []).length > 0) terms.add("has-failed-approach");
-    if (receipt.draftTitle) terms.add("draft");
   } else {
     terms.add(`type:${record.fields.type}`);
   }

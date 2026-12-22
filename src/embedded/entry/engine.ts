@@ -10,6 +10,7 @@ export type * from "../model.js";
 export { isEventId, isRecordId, ledgerActivityTypes, ledgerKnowledgeTypes, ledgerReceiptOutcomes, ledgerRelationTypes, ledgerTruthStatuses } from "../model.js";
 export { isInForce } from "../project.js";
 export type { LedgerFieldConflict, LedgerKnowledge, LedgerReceipt, LedgerRecord, LedgerTruth } from "../project.js";
+export { observedOutcome, observedStatements } from "../receipt.js";
 export { maintainLedger, type LedgerMaintenanceReport, type LedgerRetention, type MaintainOptions } from "../retention.js";
 export { MemoryLedgerStore } from "../memoryStore.js";
 export { openFileStore, type FileLedgerStoreOptions } from "../fileStore.js";

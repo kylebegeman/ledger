@@ -41,6 +41,7 @@ import {
   type LedgerRecord,
   type TruthGraph,
 } from "./project.js";
+import { authoredFields, isConsolidator, withAuthored } from "./receipt.js";
 import { redactSecrets } from "./redact.js";
 import { isUnderstood, maxAnswers, maxBlobBytes, maxEventBlobBytes, maxEventBytes, maxParents, maxRecordNumber, parseEventBody } from "./schema.js";
 import {
@@ -418,8 +419,10 @@ export class Ledger {
     });
   }
 
+  /** Add a receipt. Consolidation leaves what it says alone, except fields left out of an explicit `authored`. */
   async addReceipt(fields: LedgerReceiptFields, options: { readonly id?: string; readonly at?: string } = {}): Promise<LedgerReceipt> {
-    return (await this.addRecord("receipt", "rcp", fields, options)) as LedgerReceipt;
+    const marked = withAuthored(fields, fields.authored ?? authoredFields(undefined, fields));
+    return (await this.addRecord("receipt", "rcp", marked, options)) as LedgerReceipt;
   }
 
   async addKnowledge(fields: LedgerKnowledgeFields, options: { readonly id?: string; readonly at?: string } = {}): Promise<LedgerKnowledge> {
@@ -444,13 +447,14 @@ export class Ledger {
           fields: open,
         });
       }
-      const fields = await this.withRealEvidence({
-        ...record.fields,
-        // A title someone chose is theirs; consolidation passes draftTitle to keep replacing its own.
-        ...("title" in patch ? { draftTitle: undefined } : {}),
-        ...patch,
-        origin: record.fields.origin,
-      } as LedgerRecordFields, record.fields);
+      // Compared the way it is stored, so a secret in it does not make the same text look new.
+      const changed = this.sanitize({ ...record.fields, ...patch, origin: record.fields.origin } as LedgerRecordFields);
+      const fields = await this.withRealEvidence(
+        record.kind === "receipt" && !("authored" in patch) && !isConsolidator(options.origin)
+          ? withAuthored(changed, authoredFields(record.fields, pick(changed as LedgerReceiptFields, Object.keys(patch))))
+          : changed,
+        record.fields,
+      );
       if (canonicalJson(fields) === canonicalJson(record.fields) && record.heads.length === 1) return record;
       const known = new Set((record.fields.relations ?? []).map((relation) => `${relation.type}\n${relation.target}`));
       const answers = await this.answersTo((fields.relations ?? []).filter((relation) => !known.has(`${relation.type}\n${relation.target}`)));
@@ -976,6 +980,11 @@ export class Ledger {
     const last = rows.length > limit ? rows[limit - 1] : undefined;
     return { items: rows.slice(0, limit).flatMap((row) => map(row) ?? []), ...(last ? { next: `${last.clock}/${last.id}` } : {}) };
   }
+}
+
+/** The named fields, with undefined for the ones that are not there. */
+function pick<T extends object>(value: T, names: readonly string[]): Partial<T> {
+  return Object.fromEntries(names.map((name) => [name, (value as Readonly<Record<string, unknown>>)[name]])) as Partial<T>;
 }
 
 function readCursor(cursor: string): { readonly clock: string; readonly id: string } {
