@@ -289,6 +289,18 @@ describe("sync", () => {
     await expect(importBundle(await openTestLedger(), damaged)).rejects.toMatchObject({ code: "invalid-argument" });
   });
 
+  it("restores what it can read of a bundle, and names the rest", async () => {
+    const ledger = await openTestLedger();
+    await ledger.addReceipt(receipt("Before"));
+    const [event] = await eventsOf(ledger);
+    // An event that another version wrote and this one refuses.
+    await ledger.transact(() => ledger.commit({ events: [{ ...event!, id: `evt_${"0".repeat(26)}` }] }));
+    await ledger.addReceipt(receipt("After"));
+    const copy = await openTestLedger();
+    expect(await importBundle(copy, await exportBundle(ledger))).toMatchObject({ events: 4, rejected: [{ event: `evt_${"0".repeat(26)}` }] });
+    expect((await copy.records()).items.map((record) => record.fields.title)).toEqual(["After", "Before"]);
+  });
+
   it("bounds a page by size but always makes progress", async () => {
     const ledger = await openTestLedger();
     const big = "x".repeat(50_000);

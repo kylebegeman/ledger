@@ -1,6 +1,6 @@
 import { LedgerError } from "../machine.js";
 import { coveragePatternMatches } from "../pathPatterns.js";
-import { compareEvents, compareText } from "./identity.js";
+import { canonicalJson, compareEvents, compareText } from "./identity.js";
 import {
   isRecordId,
   type LedgerErasure,
@@ -9,6 +9,7 @@ import {
 } from "./model.js";
 import {
   foldRecord,
+  isVoid,
   originTerms,
   pathTerms,
   recordIndexRow,
@@ -85,7 +86,10 @@ export async function projectBatch(input: ProjectionInput): Promise<IndexChange>
 
   const folded = new Map<string, FoldedRecord | undefined>();
   const fold = async (id: string): Promise<FoldedRecord | undefined> => {
-    if (!folded.has(id)) folded.set(id, foldRecord(id, await eventsAbout(id)));
+    if (!folded.has(id)) {
+      folded.set(id, foldRecord(id, await eventsAbout(id)));
+      if (folded.size % 200 === 0) await yieldToHost();
+    }
     return folded.get(id);
   };
   const changed = new Set<string>();
@@ -132,34 +136,50 @@ export async function projectBatch(input: ProjectionInput): Promise<IndexChange>
     return holders.get(name);
   };
 
-  // A record's truth can depend on others, so changes spread along their relations.
-  const before = new Map<string, LedgerRecord | undefined>();
-  for (const queue = [...affected]; queue.length > 0; ) {
-    const id = queue.pop() as string;
-    const record = await fold(id);
-    const stored = await storedRecord(store, id);
-    before.set(id, stored);
-    const related = [...(stored?.fields.relations ?? []), ...(record?.fields.relations ?? [])]
-      .filter((relation) => truthRelations.includes(relation.type))
-      .map((relation) => relation.target);
-    for (const other of related) {
-      if (affected.has(other)) continue;
-      affected.add(other);
-      queue.push(other);
+  // A record's truth can depend on others, so a change spreads along relations for as long as it makes a difference.
+  const truths = new Map<string, LedgerTruth>();
+  const stored = new Map<string, LedgerRecord | undefined>();
+  for (let next = [...affected]; next.length > 0; ) {
+    await resolveTruths(next, graph, truths);
+    const judged = new Set<string>();
+    for (const id of next) {
+      const before = await storedRecord(store, id);
+      stored.set(id, before);
+      const old = judgedTargets(before?.fields);
+      const now = judgedTargets((await fold(id))?.fields);
+      if (old.length + now.length === 0) continue;
+      const truth = truths.get(id);
+      const same =
+        isVoid(before?.truth) === isVoid(truth) &&
+        before?.truth.circular === truth?.circular &&
+        (!changed.has(id) || judgmentText(foldRecord(id, await store.named(id))) === judgmentText(await fold(id)));
+      if (!same) for (const target of [...old, ...now]) judged.add(target);
     }
+    next = [...judged].filter((id) => !affected.has(id));
+    for (const id of next) affected.add(id);
   }
-  const truths = await resolveTruths(affected, graph);
   for (const id of affected) {
     const record = await fold(id);
     const truth = truths.get(id);
     if (!record || !truth) {
-      if (before.get(id)) unindex.push({ scope: "record", id });
+      if (stored.get(id)) unindex.push({ scope: "record", id });
       continue;
     }
     index.push(recordIndexRow(toRecord(record, truth, recordLabel(record, record.number === undefined ? undefined : await holderOf(id, record.number)))));
   }
   const kept = new Set(index.map((row) => `${row.scope}:${row.id}`));
   return { index, unindex: unindex.filter((row) => !kept.has(`${row.scope}:${row.id}`)) };
+}
+
+function judgedTargets(fields: LedgerRecordFields | undefined): readonly string[] {
+  return (fields?.relations ?? []).filter((relation) => truthRelations.includes(relation.type)).map((relation) => relation.target);
+}
+
+/** Everything a record contributes to the truth of others, apart from whether it holds itself. */
+function judgmentText(record: FoldedRecord | undefined): string {
+  if (!record) return "";
+  const relations = record.relations.filter(({ relation }) => truthRelations.includes(relation.type));
+  return canonicalJson([relations, record.fields.title, record.fields.origin]);
 }
 
 /** Several computers can observe one fact, such as a commit. What a tool saw comes before what someone said, then the earliest. */
@@ -258,8 +278,8 @@ export function yieldToHost(): Promise<void> {
 }
 
 export async function storedRecord(store: LedgerStore, id: string): Promise<LedgerRecord | undefined> {
-  const rows = await store.find({ scope: "record", all: [`id:${id}`], limit: 1 });
-  return rows[0]?.doc ? (JSON.parse(rows[0].doc) as LedgerRecord) : undefined;
+  const document = await store.document(id);
+  return document === undefined ? undefined : (JSON.parse(document) as LedgerRecord);
 }
 
 /** Index an event, so it is found by the conversations of everyone who observed the same thing. */

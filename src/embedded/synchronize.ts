@@ -83,7 +83,11 @@ export interface LedgerCompareAnswer extends LedgerPartList, LedgerHostState {}
 export interface LedgerSyncReport {
   readonly pulled: number;
   readonly pushed: number;
-  /** Everything one side has reached the other. False when `rejected` names something that did not. */
+  /**
+   * Everything one side has reached the other. False when `rejected` names
+   * something that did not, or when the host changed faster than this sync
+   * could follow, which the next one continues.
+   */
   readonly complete: boolean;
   readonly rejected: readonly LedgerRejection[];
 }
@@ -124,6 +128,8 @@ async function readPeer(ledger: Ledger, replica: string): Promise<Peer> {
 
 /** Other computers can keep writing while two copies are being compared, so a sync does not wait for them forever. */
 const maxRounds = 20;
+/** Rounds that only follow what is new. After these the copies are compared even while the host keeps changing. */
+const maxPlainRounds = 3;
 const maxNamedIds = 500;
 const maxRejected = 200;
 
@@ -168,14 +174,15 @@ class SyncSession {
       if (round === 0) moved += await this.retry();
       difference = await this.difference();
       if (difference === undefined || difference === this.peer.rest?.difference || round >= maxRounds) break;
-      if (moved > 0) continue;
-      if ((await this.reconcile()) > 0) continue;
+      if (moved > 0 && round < maxPlainRounds) continue;
+      if ((await this.reconcile()) > 0 || moved > 0) continue;
       await this.save({ rest: { difference, rejected: [...this.rejected.values()].slice(0, maxRejected) } });
       break;
     }
     if (difference === undefined && this.peer.rest) await this.save({ rest: undefined });
     for (const problem of this.peer.rest?.rejected ?? []) if (!this.rejected.has(problem.event)) this.rejected.set(problem.event, problem);
-    return { pulled: this.pulled, pushed: this.pushed, complete: this.rejected.size === 0, rejected: [...this.rejected.values()] };
+    const settled = difference === undefined || difference === this.peer.rest?.difference;
+    return { pulled: this.pulled, pushed: this.pushed, complete: settled && this.rejected.size === 0, rejected: [...this.rejected.values()] };
   }
 
   /** Read what is new on the host. Returns how much changed here. */
@@ -336,7 +343,9 @@ class SyncSession {
       this.note(ids.filter((id) => !this.rejected.has(id)).slice(0, maxRejected).map((event) => ({ event, reason })));
     };
     lacking(wanted.filter((id) => !known.has(id)), "The host lists this event and does not send it");
-    lacking(missingThere.filter((id) => !listed.has(id)), "The host does not take this event");
+    // A host that never had what was erased here has nothing to forget, and only a client that may erase can tell it so.
+    const erasedHere = await ledger.store.known(missingThere);
+    lacking(missingThere.filter((id) => !listed.has(id) && erasedHere.get(id) !== "erased"), "The host does not take this event");
     return 0;
   }
 
@@ -456,6 +465,11 @@ export interface LedgerBundleSummary {
   readonly events: number;
 }
 
+export interface LedgerBundleReport extends LedgerBundleSummary {
+  /** Events that could not be read. Everything else was. */
+  readonly rejected: readonly LedgerRejection[];
+}
+
 /**
  * A complete, self-checking copy of a history as compressed JSON lines. Each
  * line is compressed on its own, so a long history never has to be one string.
@@ -485,9 +499,10 @@ export async function exportBundle(ledger: Ledger): Promise<Uint8Array> {
 }
 
 /** Read a bundle into a Ledger. The whole file is checked before anything is stored, and reading it again changes nothing. */
-export async function importBundle(ledger: Ledger, bundle: Uint8Array, options: { readonly anyLedger?: boolean } = {}): Promise<LedgerBundleSummary> {
+export async function importBundle(ledger: Ledger, bundle: Uint8Array, options: { readonly anyLedger?: boolean } = {}): Promise<LedgerBundleReport> {
   const { ledger: id, pages } = await checkBundle(bundle);
   if (id !== ledger.id && !options.anyLedger) throw new LedgerError("sync-incompatible", `This bundle belongs to ${id}, not ${ledger.id}`);
+  const rejected: LedgerRejection[] = [];
   let events = 0;
   let line = 0;
   for await (const text of bundleLines(bundle)) {
@@ -495,11 +510,11 @@ export async function importBundle(ledger: Ledger, bundle: Uint8Array, options: 
     if (line === 1) continue;
     if (line > pages + 1) break;
     const result = await applyPage(ledger, JSON.parse(text) as LedgerSyncPage, options);
-    if (result.rejected[0]) throw new LedgerError("invalid-argument", `Could not read all of the bundle: ${result.rejected[0].reason}`);
+    rejected.push(...result.rejected);
     events += result.applied;
   }
   await ledger.numberArrivals();
-  return { ledger: id, pages, events };
+  return { ledger: id, pages, events, rejected };
 }
 
 async function checkBundle(bundle: Uint8Array): Promise<{ readonly ledger: string; readonly pages: number }> {

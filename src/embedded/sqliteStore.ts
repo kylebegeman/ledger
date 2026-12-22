@@ -19,6 +19,7 @@ import {
   type LedgerEntry,
   type LedgerEntryState,
   type LedgerFindQuery,
+  type LedgerFoundRow,
   type LedgerIndexRow,
   type LedgerIndexScope,
   type LedgerStore,
@@ -56,6 +57,9 @@ export interface SqliteLedgerStoreOptions {
   /** How long a write waits for another process. */
   readonly busyTimeoutMs?: number;
 }
+
+/** Fewer rows than this are looked up by term and then sorted. More are read in order until there are enough. */
+const rareTermRows = 2_000;
 
 /** Open a Ledger stored in one SQLite file through Node's built-in driver. */
 export function openSqliteStore(options: SqliteLedgerStoreOptions): LedgerStore {
@@ -166,17 +170,19 @@ class SqliteLedgerStore implements LedgerStore {
     return (rows as unknown as readonly { id: string }[]).map(({ id }) => id);
   }
 
-  async find(query: LedgerFindQuery): Promise<readonly LedgerIndexRow[]> {
-    const where = ["e.scope = ?"];
+  async find(query: LedgerFindQuery): Promise<readonly LedgerFoundRow[]> {
+    const groups = [...(query.all ?? []).map((term) => [term]), ...(query.any ?? [])];
+    const { rarest, least } = this.rarest(groups);
+    if (least === 0) return [];
+    // The plus sign keeps SQLite from reading every row in order to find a few.
+    const where = [`${rarest === undefined ? "e.scope" : "+e.scope"} = ?`];
     const values: SQLInputValue[] = [query.scope];
-    for (const term of query.all ?? []) {
-      where.push("EXISTS (SELECT 1 FROM terms t WHERE t.term = ? AND t.entry = e.entry)");
-      values.push(term);
-    }
-    if (query.any) {
-      if (query.any.length === 0) return [];
-      where.push(`e.entry IN (SELECT entry FROM terms WHERE term IN (${query.any.map(() => "?").join(", ")}))`);
-      values.push(...query.any);
+    for (const [position, group] of groups.entries()) {
+      const terms = marks(group);
+      where.push(
+        position === rarest ? `e.entry IN (SELECT entry FROM terms WHERE term IN (${terms}))` : `EXISTS (SELECT 1 FROM terms t WHERE t.term IN (${terms}) AND t.entry = e.entry)`,
+      );
+      values.push(...group);
     }
     const tokens = query.tokens ?? [];
     if (tokens.length > 0) {
@@ -191,23 +197,33 @@ class SqliteLedgerStore implements LedgerStore {
       where.push("e.clock < ?");
       values.push(query.before);
     }
+    if (query.after) {
+      where.push(`(e.clock, e.id) ${query.order === "oldest" ? ">" : "<"} (?, ?)`);
+      values.push(query.after.clock, query.after.id);
+    }
     const direction = query.order === "oldest" ? "ASC" : "DESC";
     // The number of terms varies, so these statements are prepared per call rather than cached.
     const rows = this.database
-      .prepare(
-        `SELECT e.entry, e.id, e.clock, e.doc FROM entries e WHERE ${where.join(" AND ")} ` +
-          `ORDER BY e.clock ${direction}, e.id ${direction} LIMIT ?`,
-      )
-      .all(...values, query.limit) as unknown as readonly { entry: number; id: string; clock: string; doc: string | null }[];
-    const terms = this.sql("SELECT term FROM terms WHERE entry = ? ORDER BY term");
-    return rows.map((row) => ({
-      scope: query.scope,
-      id: row.id,
-      clock: row.clock,
-      terms: (terms.all(row.entry) as unknown as readonly { term: string }[]).map((item) => item.term),
-      tokens: [],
-      ...(row.doc === null ? {} : { doc: row.doc }),
-    }));
+      .prepare(`SELECT e.id, e.clock, e.doc FROM entries e WHERE ${where.join(" AND ")} ORDER BY e.clock ${direction}, e.id ${direction} LIMIT ?`)
+      .all(...values, query.limit) as unknown as readonly { id: string; clock: string; doc: string | null }[];
+    return rows.map(({ id, clock, doc }) => ({ id, clock, ...(doc === null ? {} : { doc }) }));
+  }
+
+  async document(id: string): Promise<string | undefined> {
+    const row = this.sql("SELECT doc FROM entries WHERE scope = 'record' AND id = ?").get(id) as { doc: string | null } | undefined;
+    return row?.doc ?? undefined;
+  }
+
+  /** The group of terms with the fewest rows, unless even that one has many. */
+  private rarest(groups: readonly (readonly string[])[]): { readonly rarest?: number; readonly least: number } {
+    let rarest: number | undefined;
+    let least = rareTermRows;
+    for (const [position, group] of groups.entries()) {
+      const count = this.database.prepare(`SELECT COUNT(*) AS value FROM (SELECT 1 FROM terms WHERE term IN (${marks(group)}) LIMIT ${least})`);
+      const { value } = count.get(...group) as { value: number };
+      if (value < least) [rarest, least] = [position, value];
+    }
+    return { least, ...(rarest === undefined ? {} : { rarest }) };
   }
 
   async terms(scope: LedgerIndexScope, prefix: string, limit: number): Promise<readonly LedgerTermCount[]> {
@@ -260,15 +276,18 @@ class SqliteLedgerStore implements LedgerStore {
   }
 
   async compact(options: LedgerCompactOptions): Promise<LedgerCompactResult> {
-    this.database.exec("INSERT INTO search(search) VALUES ('optimize')");
-    // Search pages keep words of removed rows in their unused space; only a rewrite clears them.
-    this.database.exec(options.scrub ? "VACUUM" : "PRAGMA incremental_vacuum");
-    // Old pages stay in the write-ahead log while another process reads from it. This can be tried again, so it
-    // waits only a moment and does not hold up the application's thread.
+    // This can be tried again, so it waits only a moment for another process and does not hold up the application's thread.
     this.database.exec(`PRAGMA busy_timeout = ${Math.min(200, this.busyTimeoutMs)}`);
     try {
+      this.database.exec("INSERT INTO search(search) VALUES ('optimize')");
+      // Search pages keep words of removed rows in their unused space; only a rewrite clears them.
+      this.database.exec(options.scrub ? "VACUUM" : "PRAGMA incremental_vacuum");
+      // Old pages stay in the write-ahead log while another process reads from it.
       const { busy } = this.database.prepare("PRAGMA wal_checkpoint(TRUNCATE)").get() as { busy: number };
       return { generation: options.generation, clean: busy === 0 };
+    } catch (error) {
+      if (!isBusy(error)) throw error;
+      return { generation: options.generation, clean: false };
     } finally {
       this.database.exec(`PRAGMA busy_timeout = ${this.busyTimeoutMs}`);
     }
@@ -394,6 +413,17 @@ class SqliteLedgerStore implements LedgerStore {
     if (!statement) this.statements.set(text, (statement = this.database.prepare(text)));
     return statement;
   }
+}
+
+/** Placeholders for a list of values. */
+function marks(values: readonly unknown[]): string {
+  return values.map(() => "?").join(", ");
+}
+
+/** Whether another connection holds the file: SQLITE_BUSY or SQLITE_LOCKED, with whatever detail in the higher bits. */
+function isBusy(error: unknown): boolean {
+  const code = Number((error as { readonly errcode?: unknown } | undefined)?.errcode) & 0xff;
+  return code === 5 || code === 6;
 }
 
 function parse(row: unknown): LedgerEvent {

@@ -36,7 +36,9 @@ export interface LedgerStore {
   parts(): Promise<ReadonlyMap<string, LedgerSum>>;
   /** Ids in one part, by clock. */
   idsIn(part: string, bounds?: { readonly from?: string; readonly before?: string }): Promise<readonly string[]>;
-  find(query: LedgerFindQuery): Promise<readonly LedgerIndexRow[]>;
+  find(query: LedgerFindQuery): Promise<readonly LedgerFoundRow[]>;
+  /** The indexed document of one record. */
+  document(id: string): Promise<string | undefined>;
   /** Distinct terms with a prefix, most used first. */
   terms(scope: LedgerIndexScope, prefix: string, limit: number): Promise<readonly LedgerTermCount[]>;
   blob(hash: string): Promise<Uint8Array | undefined>;
@@ -68,7 +70,7 @@ export interface LedgerCompactOptions {
 export interface LedgerCompactResult {
   /** A rewrite can count as a commit. */
   readonly generation: number;
-  /** False when another process kept removed text from being cleared. */
+  /** False when another process kept removed text from being cleared for now. */
   readonly clean: boolean;
 }
 
@@ -85,12 +87,15 @@ export interface LedgerIndexRow {
   readonly doc?: string;
 }
 
+/** What a search of the index gives back. */
+export type LedgerFoundRow = Pick<LedgerIndexRow, "id" | "clock" | "doc">;
+
 export interface LedgerFindQuery {
   readonly scope: LedgerIndexScope;
   /** Every term must be present. */
   readonly all?: readonly string[];
-  /** At least one term must be present. */
-  readonly any?: readonly string[];
+  /** Of each group, at least one term must be present. */
+  readonly any?: readonly (readonly string[])[];
   /** Search tokens, matched by prefix. */
   readonly tokens?: readonly string[];
   /** Whether all tokens must match, or any one. */
@@ -99,6 +104,8 @@ export interface LedgerFindQuery {
   readonly from?: string;
   /** Exclusive upper clock bound. */
   readonly before?: string;
+  /** Continue after this row, in the order asked for. */
+  readonly after?: Pick<LedgerIndexRow, "clock" | "id">;
   readonly order?: "newest" | "oldest";
   readonly limit: number;
 }

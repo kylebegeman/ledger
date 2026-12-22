@@ -15,6 +15,7 @@ export type {
 } from "../exchange.js";
 export { createSyncHost, exportBundle, importBundle, joinLedger, localTransport, syncLedger } from "../synchronize.js";
 export type {
+  LedgerBundleReport,
   LedgerBundleSummary,
   LedgerCompareAnswer,
   LedgerCompareRequest,

@@ -5,12 +5,14 @@ import {
   linkSync,
   mkdirSync,
   openSync,
+  readdirSync,
   readFileSync,
   renameSync,
   statSync,
   unlinkSync,
   writeFileSync,
   writeSync,
+  type Stats,
 } from "node:fs";
 import path from "node:path";
 import { threadId } from "node:worker_threads";
@@ -24,8 +26,8 @@ const fileFormat = 1;
 
 /** The parts of a batch that are history. The index is rebuilt from them. */
 interface JournalLine {
-  /** Written last by a rewrite: how many commits it stands for, and the highest position they used. */
-  readonly rewritten?: { readonly commits: number; readonly position: number };
+  /** Written last by a rewrite: the highest position used so far. */
+  readonly last?: number;
   /** Written by a rewrite: entries where they were. An erased one is its id alone. */
   readonly entries?: readonly (readonly [number, LedgerEvent | string])[];
   readonly events?: readonly LedgerEvent[];
@@ -55,17 +57,19 @@ class FileLedgerStore extends MemoryLedgerStore {
   /** Bytes of the journal this process has read or written, and the file they are in. */
   private size = 0;
   private inode = 0;
+  private modified = 0;
 
   constructor(private readonly file: string) {
     super();
     mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+    if (this.leftovers().length > 0) this.locked(() => this.removeLeftovers());
     this.load();
   }
 
   /** Reads what another process wrote, so the caller always works from the current history. */
   override async generation(): Promise<number> {
     if (this.changedElsewhere()) this.reload();
-    return this.commits;
+    return this.states;
   }
 
   override async commit(batch: LedgerStoreBatch): Promise<number> {
@@ -74,15 +78,13 @@ class FileLedgerStore extends MemoryLedgerStore {
     if (line) this.append([line]);
     this.apply(batch);
     // The index is this process's own, so a commit that only changes it is not news to others.
-    if (line) this.commits += 1;
-    return this.commits;
+    if (line) this.states += 1;
+    return this.states;
   }
 
   /** Rewrite the journal as the current state, without removed content. */
   override async compact(options: LedgerCompactOptions): Promise<LedgerCompactResult> {
-    if (options.generation !== this.commits) throw storeConflict();
-    // Counted as a commit, so a process that read the old file reads the new one before it goes on.
-    const commits = this.commits + 1;
+    if (options.generation !== this.states) throw storeConflict();
     const entries = [...this.log.values()].map(({ position, id, event }) => [position, event ?? id] as const);
     const lines: JournalLine[] = [
       { meta: Object.fromEntries(this.metadata) },
@@ -90,12 +92,13 @@ class FileLedgerStore extends MemoryLedgerStore {
       ...[...this.blobData].map(([hash, blob]) => ({
         blobs: [{ hash, clock: blob.clock, data: Buffer.from(blob.data).toString("base64") }],
       })),
-      { rewritten: { commits, position: this.position } },
+      { last: this.position },
     ];
     const temporary = `${this.file}.${process.pid}.tmp`;
     this.locked(() => {
       // Someone else's commits are not in memory here, and a rewrite would drop them.
       if (this.changedElsewhere()) throw storeConflict();
+      this.removeLeftovers();
       const content = Buffer.from(encode([{ format: fileFormat }, ...lines]));
       const handle = openSync(temporary, "w", 0o600);
       try {
@@ -109,16 +112,36 @@ class FileLedgerStore extends MemoryLedgerStore {
         closeSync(handle);
       }
       renameSync(temporary, this.file);
-      this.commits = commits;
-      this.size = content.length;
-      this.inode = statSync(this.file).ino;
+      this.remember(content.length);
     });
-    return { generation: commits, clean: true };
+    return { generation: this.states, clean: true };
+  }
+
+  /** Rewrites that never finished. They can hold text that was erased since. */
+  private leftovers(): readonly string[] {
+    const prefix = `${path.basename(this.file)}.`;
+    return readdirSync(path.dirname(this.file))
+      .filter((name) => name.startsWith(prefix) && /^\d+\.tmp$/.test(name.slice(prefix.length)))
+      .map((name) => path.join(path.dirname(this.file), name));
+  }
+
+  /** Whoever writes one holds the lock, so with the lock in hand they are all abandoned. */
+  private removeLeftovers(): void {
+    for (const file of this.leftovers()) unlinkSync(file);
+  }
+
+  private remember(size: number, { ino, mtimeMs } = statSync(this.file)): void {
+    this.size = size;
+    this.inode = ino;
+    this.modified = mtimeMs;
   }
 
   private load(): void {
     let raw: Buffer;
+    let before: Stats;
     try {
+      // Looked at first, so a change while reading shows as one afterwards.
+      before = statSync(this.file);
       raw = readFileSync(this.file);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
@@ -127,7 +150,6 @@ class FileLedgerStore extends MemoryLedgerStore {
     // A crash can leave a partial last line. It was never acknowledged, so it is dropped.
     const end = raw.lastIndexOf(10) + 1;
     const lines = raw.subarray(0, end).toString("utf8").split("\n").filter(Boolean);
-    let base = 0;
     for (const [index, line] of lines.entries()) {
       const entry = decode(line, this.file, index + 1);
       if (index === 0) {
@@ -146,35 +168,33 @@ class FileLedgerStore extends MemoryLedgerStore {
         ...journal,
         blobs: journal.blobs?.map((blob) => ({ ...blob, data: Buffer.from(blob.data, "base64") })),
       });
-      if (journal.rewritten) {
-        base = journal.rewritten.commits - index;
-        this.position = journal.rewritten.position;
-      }
+      if (journal.last !== undefined) this.position = journal.last;
     }
-    this.commits = lines.length === 0 ? 0 : base + lines.length - 1;
-    this.size = end;
-    this.inode = statSync(this.file).ino;
+    this.remember(end, before);
   }
 
   private append(lines: readonly JournalLine[]): void {
     this.locked(() => {
       if (this.changedElsewhere()) throw storeConflict();
+      let written = this.size;
       const handle = openSync(this.file, this.size === 0 ? "w" : "r+", 0o600);
       try {
         const content = Buffer.from(encode(this.size === 0 ? [{ format: fileFormat }, ...lines] : lines));
         writeFully(handle, content, this.size);
         fsyncSync(handle);
-        this.size += content.length;
-        this.inode = fstatSync(handle).ino;
+        written = this.size + content.length;
       } finally {
         closeSync(handle);
       }
+      this.remember(written);
     });
   }
 
   private reload(): void {
     this.reset();
     this.size = 0;
+    // The file can hold as many commits as before and still be another one.
+    this.states += 1;
     this.load();
   }
 
@@ -188,10 +208,12 @@ class FileLedgerStore extends MemoryLedgerStore {
       throw error;
     }
     try {
-      const { size, ino } = fstatSync(handle);
-      if (size === this.size && (ino === this.inode || size === 0)) return false;
+      const { size, ino, mtimeMs } = fstatSync(handle);
+      if (size === 0 && this.size === 0) return false;
+      if (ino !== this.inode || size < this.size) return true;
+      if (size === this.size) return mtimeMs !== this.modified;
       // A half-written last line from a crash is not history; the next append replaces it.
-      return size < this.size || ino !== this.inode || readFileSync(this.file).subarray(this.size).includes(10);
+      return readFileSync(this.file).subarray(this.size).includes(10);
     } finally {
       closeSync(handle);
     }

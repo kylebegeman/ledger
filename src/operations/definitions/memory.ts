@@ -11,7 +11,7 @@ import {
   importBundle,
   localTransport,
   syncLedger,
-  type LedgerBundleSummary,
+  type LedgerBundleReport,
   type LedgerSyncReport,
 } from "../../embedded/synchronize.js";
 import { LedgerError } from "../../machine.js";
@@ -84,7 +84,7 @@ export interface MemoryImportInput extends MemoryStoreInput {
 
 export interface MemoryImportOutput {
   readonly repository?: ImportRepositoryResult;
-  readonly bundle?: LedgerBundleSummary;
+  readonly bundle?: LedgerBundleReport;
 }
 
 export const memoryImportOperation = defineOperation<MemoryImportInput, MemoryImportOutput>({
@@ -112,7 +112,7 @@ export const memoryImportOperation = defineOperation<MemoryImportInput, MemoryIm
 directory. The repository is only read, and importing again updates the same
 records. --repository names it so that every checkout imports one set of
 records; it defaults to the project directory's name. The store is created
-when it does not exist.`,
+when it does not exist. Exits 1 when part of a bundle could not be read.`,
   },
   async run(context, input) {
     if (input.bundle && input.repository) throw new LedgerError("invalid-argument", "--bundle cannot be combined with --repository");
@@ -128,7 +128,7 @@ when it does not exist.`,
         if (fresh) await ledger.setIdentity(summary.ledger);
         return summary;
       });
-      return { data: { bundle } };
+      return { data: { bundle }, exitCode: bundle.rejected.length > 0 ? 1 : 0 };
     }
     const root = await findProjectRoot(context.cwd);
     const repository = input.repository ?? path.basename(root);
@@ -136,7 +136,10 @@ when it does not exist.`,
   },
   format: (data) =>
     data.bundle
-      ? `Imported ${data.bundle.events} ${plural(data.bundle.events, "event", "events")} from ${data.bundle.ledger}.`
+      ? [
+          `Imported ${data.bundle.events} ${plural(data.bundle.events, "event", "events")} from ${data.bundle.ledger}.`,
+          ...data.bundle.rejected.slice(0, 20).map(({ event, reason }) => `Could not read ${event}: ${reason}`),
+        ].join("\n")
       : `Added ${data.repository?.added ?? 0}, updated ${data.repository?.updated ?? 0}, unchanged ${data.repository?.unchanged ?? 0}.`,
 });
 

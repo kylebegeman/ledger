@@ -42,6 +42,11 @@ export function estimateTextTokens(text: string): number {
   return Math.ceil(text.length / 4);
 }
 
+/** Replace halves of characters, which no file or database can hold. */
+export function wellFormed(text: string): string {
+  return text.replace(/\p{Surrogate}/gu, "\ufffd");
+}
+
 /** Cut text to a length on a word boundary, with an ellipsis. */
 export function clip(text: string, max: number): string {
   const line = text.replace(/\s+/g, " ").trim();

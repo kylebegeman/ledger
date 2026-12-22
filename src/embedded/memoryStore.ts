@@ -14,6 +14,7 @@ import {
   type LedgerEntry,
   type LedgerEntryState,
   type LedgerFindQuery,
+  type LedgerFoundRow,
   type LedgerIndexRow,
   type LedgerIndexScope,
   type LedgerStore,
@@ -39,7 +40,8 @@ export class MemoryLedgerStore implements LedgerStore {
   protected readonly log = new Map<string, LedgerEntry>();
   protected readonly blobData = new Map<string, StoredBlob>();
   protected position = 0;
-  protected commits = 0;
+  /** Counts the states this process has seen. */
+  protected states = 0;
 
   private readonly names = new Map<string, Set<string>>();
   /** Ids in each part, and what they add up to. */
@@ -50,7 +52,7 @@ export class MemoryLedgerStore implements LedgerStore {
   };
 
   async generation(): Promise<number> {
-    return this.commits;
+    return this.states;
   }
 
   async meta(key: string): Promise<string | undefined> {
@@ -102,21 +104,25 @@ export class MemoryLedgerStore implements LedgerStore {
       .map(({ id }) => id);
   }
 
-  async find(query: LedgerFindQuery): Promise<readonly LedgerIndexRow[]> {
+  async find(query: LedgerFindQuery): Promise<readonly LedgerFoundRow[]> {
     const tokens = query.tokens ?? [];
+    const direction = query.order === "oldest" ? 1 : -1;
+    const { after } = query;
     const matches = [...this.index[query.scope].values()].filter((row) => {
       if (query.from !== undefined && row.clock < query.from) return false;
       if (query.before !== undefined && row.clock >= query.before) return false;
+      if (after && direction * compareEvents(row, after) <= 0) return false;
       if (query.all && !query.all.every((term) => row.terms.includes(term))) return false;
-      if (query.any && !query.any.some((term) => row.terms.includes(term))) return false;
+      if (query.any && !query.any.every((group) => group.some((term) => row.terms.includes(term)))) return false;
       if (tokens.length === 0) return true;
       const has = (token: string): boolean => row.tokens.some((candidate) => candidate.startsWith(token));
       return query.match === "any" ? tokens.some(has) : tokens.every(has);
     });
-    const direction = query.order === "oldest" ? 1 : -1;
-    return matches
-      .sort((left, right) => direction * (compareText(left.clock, right.clock) || compareText(left.id, right.id)))
-      .slice(0, query.limit);
+    return matches.sort((left, right) => direction * compareEvents(left, right)).slice(0, query.limit);
+  }
+
+  async document(id: string): Promise<string | undefined> {
+    return this.index.record.get(id)?.doc;
   }
 
   async terms(scope: LedgerIndexScope, prefix: string, limit: number): Promise<readonly LedgerTermCount[]> {
@@ -168,8 +174,8 @@ export class MemoryLedgerStore implements LedgerStore {
   async commit(batch: LedgerStoreBatch): Promise<number> {
     this.check(batch);
     this.apply(batch);
-    this.commits += 1;
-    return this.commits;
+    this.states += 1;
+    return this.states;
   }
 
   async compact({ generation }: LedgerCompactOptions): Promise<LedgerCompactResult> {
@@ -180,7 +186,7 @@ export class MemoryLedgerStore implements LedgerStore {
 
   /** Fail before anything changes, so a rejected batch leaves no trace. */
   protected check(batch: LedgerStoreBatch): void {
-    if (batch.generation !== this.commits) throw storeConflict();
+    if (batch.generation !== this.states) throw storeConflict();
     for (const { id } of batch.events ?? []) {
       if (this.log.has(id)) throw new LedgerError("integrity-baseline-invalid", `${id} is already stored`);
     }
@@ -220,7 +226,6 @@ export class MemoryLedgerStore implements LedgerStore {
   protected reset(): void {
     for (const map of [this.metadata, this.log, this.blobData, this.names, this.members, this.index.activity, this.index.record]) map.clear();
     this.position = 0;
-    this.commits = 0;
   }
 
   /** Add an entry at the end, or where a rewritten file says it was. */
