@@ -22,7 +22,7 @@ import {
 import { canonicalJson } from "./identity.js";
 import { yieldToHost } from "./indexing.js";
 import type { Ledger } from "./ledger.js";
-import { addSums, parseSum, sumText } from "./store.js";
+import { addSums, parseSum, sumText, type LedgerEntryState } from "./store.js";
 
 /**
  * How a client reaches its host. The host application owns storage, sign-in,
@@ -144,7 +144,7 @@ class SyncSession {
   private pushed = 0;
   private readonly rejected = new Map<string, LedgerRejection>();
   /** Events the host sent during this sync, which it need not get back. */
-  private readonly received = new Set<string>();
+  private readonly received = new Map<string, LedgerEntryState>();
   private peer: Peer = { replica: "", cursor: 0, sent: 0 };
   private host: LedgerHostState = { horizon: "", digest: "" };
   private horizon = "";
@@ -215,8 +215,8 @@ class SyncSession {
     this.peer = peer;
     this.host = page;
     this.pulled += result.applied;
-    for (const { id } of page.events) this.received.add(id);
-    for (const id of page.erased) this.received.add(id);
+    for (const { id } of page.events) this.received.set(id, "held");
+    for (const id of page.erased) this.received.set(id, "erased");
     this.note(result.rejected);
     return result.applied + result.erased;
   }
@@ -328,7 +328,16 @@ class SyncSession {
     // What is erased on one side is not missing there.
     const known = await ledger.store.known(missingHere);
     const wanted = missingHere.filter((id) => known.get(id) !== "erased");
-    return (await this.fetchIds(wanted)) + (await this.sendIds(missingThere));
+    const moved = (await this.fetchIds(wanted)) + (await this.sendIds(missingThere));
+    if (moved > 0) return moved;
+    // Neither side changed. A version that files an event differently still has it, and anything else is a problem to report.
+    const listed = new Set([...theirs.values()].flatMap((ids) => [...ids]));
+    const lacking = (ids: readonly string[], reason: string): void => {
+      this.note(ids.filter((id) => !this.rejected.has(id)).slice(0, maxRejected).map((event) => ({ event, reason })));
+    };
+    lacking(wanted.filter((id) => !known.has(id)), "The host lists this event and does not send it");
+    lacking(missingThere.filter((id) => !listed.has(id)), "The host does not take this event");
+    return 0;
   }
 
   private note(problems: readonly LedgerRejection[]): void {

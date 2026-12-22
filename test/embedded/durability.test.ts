@@ -331,6 +331,45 @@ describe("one event that cannot be accepted", () => {
     expect(await visible(reader)).toEqual(await visible(host));
   });
 
+  it("is reported even when the host takes a page and says nothing", async () => {
+    const host = await openTestLedger();
+    const writer = await openTestLedger({ numbering: false });
+    await writer.append([{ activity: edit(["src/kept.ts"]) }, { activity: edit(["src/dropped.ts"]) }]);
+    const [, dropped] = (await eventsOf(writer)) as [LedgerEvent, LedgerEvent];
+    const direct = localTransport(host);
+    const careless = { ...direct, push: (request: LedgerPushRequest) => direct.push({ ...request, events: request.events.filter((event) => event.id !== dropped.id) }) };
+    for (let round = 0; round < 2; round += 1) {
+      expect(await syncLedger(writer, careless)).toMatchObject({ complete: false, rejected: [{ event: dropped.id, reason: "The host does not take this event" }] });
+    }
+    // It counts as unsent, so retention leaves it alone.
+    expect(await maintainLedger(writer, { activityDays: 0, maxBytes: 1 })).toMatchObject({ expiredActivity: 1 });
+    expect(await paths(writer)).toEqual(["src/dropped.ts"]);
+    expect(await syncLedger(writer, direct)).toMatchObject({ complete: true, pushed: 1 });
+  });
+
+  it("does not matter when two versions file an event differently", async () => {
+    const host = await openTestLedger();
+    const newer = await openTestLedger({ numbering: false });
+    await newer.append([{ activity: edit(["src/a.ts"]) }]);
+    await syncLedger(newer, localTransport(host));
+    // The host does not know this kind of activity can expire, so it counts it elsewhere.
+    const direct = localTransport(host);
+    const move = (parts: Readonly<Record<string, readonly string[]>>) => Object.fromEntries(Object.entries(parts).map(([part, ids]) => [part.replace(/^d.*/, "k0"), ids]));
+    const swap = <T extends { readonly digest: string }>(answer: T): T => ({ ...answer, digest: `${answer.digest.slice(64)}${answer.digest.slice(32, 64)}${answer.digest.slice(0, 32)}` });
+    let compared = 0;
+    const older = {
+      pull: async (request: Parameters<typeof direct.pull>[0]) => swap(await direct.pull(request)),
+      push: async (request: LedgerPushRequest) => swap(await direct.push(request)),
+      compare: async (request: Parameters<typeof direct.compare>[0]) => {
+        compared += 1;
+        const answer = await direct.compare({ ...request, sums: {} });
+        return swap({ ...answer, parts: { ...Object.fromEntries(Object.keys(request.sums).map((part) => [part, []])), ...move(answer.parts) } });
+      },
+    };
+    for (let round = 0; round < 2; round += 1) expect(await syncLedger(newer, older)).toMatchObject({ complete: true, pulled: 0, pushed: 0 });
+    expect(compared).toBe(1);
+  });
+
   it("does not keep history restored from a lost computer from being sent", async () => {
     const host = await openTestLedger();
     const lost = await openTestLedger();
