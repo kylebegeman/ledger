@@ -266,6 +266,33 @@ describe("catching up from Git", { timeout: 30_000 }, () => {
     expect((await ledger.activity({ types: ["gap"] })).items.map((item) => item.activity.gap?.reason)).toEqual(["history-rewritten", "recorder-offline"]);
   });
 
+  it("follows the branch, tells commits apart, and caps an import", async () => {
+    const { root, git, write } = await repository();
+    const commit = async (name: string): Promise<void> => {
+      await write(`src/${name}.ts`, `${name}\n`);
+      git("add", "."); git("commit", "-qm", name);
+    };
+    await commit("base");
+    const ledger = await openTestLedger();
+    const target = { root, checkout: "main", origin: { ...human }, originOf: (item: { subject: string }) => (item.subject === "by agent" ? agent : human) };
+    await resumeCapture(ledger, target);
+    git("switch", "-qc", "topic");
+    for (const name of ["one", "two", "three"]) await commit(name);
+    git("switch", "-q", "main");
+    git("merge", "-q", "--no-ff", "topic", "-m", "Merge topic");
+    await commit("by agent");
+    await write("src/unsaved.ts", "x\n");
+    // Loom was watching, so files an agent is still editing are not a gap.
+    expect(await resumeCapture(ledger, { ...target, watched: true })).toEqual({ commits: 2 });
+    const [merge, last] = (await ledger.activity({ types: ["merge", "commit"], order: "oldest" })).items;
+    expect(merge?.activity).toMatchObject({ type: "merge", summary: "Merge topic", origin: { actor: { kind: "human" } } });
+    expect(merge?.activity.files?.map((file) => file.path)).toEqual(["src/one.ts", "src/three.ts", "src/two.ts"]);
+    expect(last?.activity.origin).toMatchObject({ session: "session-1", branch: "main" });
+    for (const name of ["a", "b", "c", "d"]) await commit(name);
+    expect(await resumeCapture(ledger, { ...target, watched: true, maxCommits: 3 })).toEqual({ commits: 3, gap: "bulk-import" });
+    expect((await ledger.activity({ types: ["gap"] })).items[0]?.activity.summary).toBe("1 older commit arrived at once and was left out. Git still has the full history.");
+  });
+
   it("does not pass a revision through as an option", async () => {
     await expect(readCommits({ root: ".", since: "--output=/tmp/x" })).rejects.toMatchObject({ code: "invalid-argument" });
   });

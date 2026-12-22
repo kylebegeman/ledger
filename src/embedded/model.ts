@@ -106,7 +106,7 @@ export interface LedgerActivity {
   readonly release?: { readonly version: string; readonly commit?: string; readonly url?: string };
   /** A period this Ledger knows it did not record. */
   readonly gap?: {
-    readonly reason: "recorder-offline" | "history-rewritten" | "storage-full" | "paused";
+    readonly reason: "recorder-offline" | "history-rewritten" | "bulk-import" | "storage-full" | "paused";
     readonly from?: string;
     readonly to?: string;
     /** Commits recovered from Git for the same period. */
