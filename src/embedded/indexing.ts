@@ -181,7 +181,8 @@ export async function projectAll(
   const folded = new Map<string, FoldedRecord>();
   const sources = new Map<string, FoldedRecord[]>();
   const numbers = new Map<string, FoldedRecord[]>();
-  for (const id of [...records].sort()) {
+  for (const [index, id] of [...records].sort().entries()) {
+    if (index % 200 === 199) await yieldToHost();
     const record = foldRecord(id, await store.about(id));
     if (!record) continue;
     folded.set(id, record);
@@ -199,6 +200,7 @@ export async function projectAll(
     rows.push(recordIndexRow(toRecord(record, truths.get(record.id) as LedgerTruth, recordLabel(record, claims))));
     if (rows.length >= 200) {
       await commit({ index: rows });
+      await yieldToHost();
       rows = [];
     }
   }
@@ -211,6 +213,14 @@ export async function eachEvent(
   pageSize = 500,
 ): Promise<void> {
   for (const replica of Object.keys(await store.heads())) await eachEventOf(store, replica, 0, visit, pageSize);
+}
+
+/**
+ * Let the host's other work run. SQLite answers at once, so a long job would
+ * otherwise hold a server's event loop until it finished.
+ */
+export function yieldToHost(): Promise<void> {
+  return new Promise((resolve) => setImmediate(resolve));
 }
 
 /** Visit one replica's stored events after a sequence number, in order. */
@@ -227,6 +237,7 @@ export async function eachEventOf(
     if (!last) return;
     await visit(events);
     position = last.seq;
+    if (events.length === pageSize) await yieldToHost();
   }
 }
 
