@@ -29,6 +29,7 @@ async function tryGit(root: string, args: readonly string[]): Promise<string | u
 }
 
 const commitPage = 200;
+const defaultMaxCommits = 1_000;
 const commitPattern = /^[0-9a-f]{40,64}$/;
 
 export interface ReadCommitsOptions {
@@ -40,6 +41,8 @@ export interface ReadCommitsOptions {
   readonly limit?: number;
   /** Commits to pass over first, counting from the oldest. */
   readonly skip?: number;
+  /** Follow the branch itself: a merge counts as one commit with everything it brought in. */
+  readonly firstParent?: boolean;
 }
 
 /** Commits with their changed files, oldest first. */
@@ -52,13 +55,15 @@ export async function readCommits(options: ReadCommitsOptions): Promise<readonly
   }
   const range = options.since ? [`${options.since}..${until}`] : [until];
   // Git counts limits from the newest commit, so pick the ones to read by name.
-  const listed = (await git(options.root, ["rev-list", "--reverse", ...range, "--"])).split("\n").filter(Boolean);
+  const parents = options.firstParent ? ["--first-parent"] : [];
+  const listed = (await git(options.root, ["rev-list", "--reverse", ...parents, ...range, "--"])).split("\n").filter(Boolean);
   const skip = Math.max(0, Math.floor(options.skip ?? 0));
   const wanted = listed.slice(skip, skip + Math.max(1, Math.floor(options.limit ?? 500)));
   if (wanted.length === 0) return [];
   const output = await git(options.root, [
     "log",
     "--no-walk=unsorted",
+    ...(options.firstParent ? ["--diff-merges=first-parent"] : []),
     "--no-renames",
     "--no-ext-diff",
     "--raw",
@@ -103,7 +108,13 @@ export interface CaptureTarget {
   /** Names this checkout in the Ledger, for example a worktree id. */
   readonly checkout: string;
   readonly origin: LedgerOrigin;
+  /** Who made a commit, when that can differ from `origin`, for example by when it was made. */
+  readonly originOf?: (commit: CommitInput) => LedgerOrigin;
   readonly policy?: LedgerCapturePolicy;
+  /** The host was running since the last checkpoint, so a changed working tree is not a gap. */
+  readonly watched?: boolean;
+  /** Most commits to record at once. More than that is an import, and Git keeps the rest. */
+  readonly maxCommits?: number;
 }
 
 interface CaptureCheckpoint {
@@ -114,7 +125,7 @@ interface CaptureCheckpoint {
 
 export interface ResumeResult {
   readonly commits: number;
-  readonly gap?: "recorder-offline" | "history-rewritten";
+  readonly gap?: "recorder-offline" | "history-rewritten" | "bulk-import";
 }
 
 /** Remember the state of a checkout, so the next start can tell what happened in between. */
@@ -134,10 +145,9 @@ export async function resumeCapture(ledger: Ledger, target: CaptureTarget): Prom
   const previous = saved ? (JSON.parse(saved) as CaptureCheckpoint) : undefined;
   const current = await checkoutState(target.root);
   const branch = (await tryGit(target.root, ["symbolic-ref", "--short", "-q", "HEAD"]))?.trim();
-  const recorder = new LedgerRecorder(ledger, {
-    origin: { ...target.origin, ...(branch ? { branch } : {}) },
-    ...(target.policy ? { policy: target.policy } : {}),
-  });
+  const recorderFor = (origin: LedgerOrigin): LedgerRecorder =>
+    new LedgerRecorder(ledger, { origin: { ...origin, ...(branch ? { branch } : {}) }, ...(target.policy ? { policy: target.policy } : {}) });
+  const recorder = recorderFor(target.origin);
   let result: ResumeResult = { commits: 0 };
   if (previous) {
     const to = new Date(ledger.now()).toISOString();
@@ -146,21 +156,29 @@ export async function resumeCapture(ledger: Ledger, target: CaptureTarget): Prom
       previous.head !== current.head &&
       (current.head === undefined || (await tryGit(target.root, ["merge-base", "--is-ancestor", previous.head, current.head])) === undefined);
     let recovered = 0;
+    let skipped = 0;
     if (previous.head && current.head && previous.head !== current.head) {
+      const total = Number(await git(target.root, ["rev-list", "--count", "--first-parent", `${previous.head}..${current.head}`, "--"]));
+      skipped = Math.max(0, total - (target.maxCommits ?? defaultMaxCommits));
       for (;;) {
-        const commits = await readCommits({ root: target.root, since: previous.head, until: current.head, skip: recovered, limit: commitPage });
-        await recorder.commits(commits);
+        const commits = await readCommits({
+          root: target.root, since: previous.head, until: current.head, skip: skipped + recovered, limit: commitPage, firstParent: true,
+        });
+        for (const commit of commits) await (target.originOf ? recorderFor(target.originOf(commit)) : recorder).commits([commit]);
         recovered += commits.length;
         if (commits.length < commitPage) break;
       }
     }
-    const gap = rewritten ? "history-rewritten" : previous.tree !== current.tree ? "recorder-offline" : undefined;
+    const unseen = !target.watched && previous.tree !== current.tree;
+    const gap = rewritten ? "history-rewritten" : skipped > 0 ? "bulk-import" : unseen ? "recorder-offline" : undefined;
     if (gap) {
       await recorder.gap(
         { reason: gap, from: previous.at, to, recoveredCommits: recovered },
         gap === "history-rewritten"
-          ? "The branch history was rewritten while nothing was recording."
-          : "Files changed while nothing was recording. Edits that were overwritten are not in this history.",
+          ? "The branch history was rewritten, so earlier commits may no longer be on it."
+          : gap === "bulk-import"
+            ? `${skipped} older ${skipped === 1 ? "commit" : "commits"} arrived at once and ${skipped === 1 ? "was" : "were"} left out. Git still has the full history.`
+            : "Files changed while nothing was recording. Edits that were overwritten are not in this history.",
       );
     }
     result = { commits: recovered, ...(gap ? { gap } : {}) };

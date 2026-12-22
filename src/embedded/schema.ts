@@ -111,7 +111,7 @@ const activity = z.looseObject({
   release: z.looseObject({ version: idText, commit: idText.optional(), url: shortText.optional() }).optional(),
   gap: z
     .looseObject({
-      reason: z.enum(["recorder-offline", "history-rewritten", "storage-full", "paused"]),
+      reason: z.enum(["recorder-offline", "history-rewritten", "bulk-import", "storage-full", "paused"]),
       from: timeText.optional(),
       to: timeText.optional(),
       recoveredCommits: count.optional(),
