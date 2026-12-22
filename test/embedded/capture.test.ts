@@ -1249,6 +1249,20 @@ describe("consolidation", () => {
     expect(((await ledger.record(login!.id)) as LedgerReceipt).fields.followUps).toMatchObject([{ text: "Tell support", done: true }]);
   });
 
+  it("does not leave the name behind when the words move to a commit", async () => {
+    const time = new TestTime();
+    const ledger = await openTestLedger({ now: time.now });
+    const work = session(ledger, time, "run-1");
+    for (const name of ["a", "b", "c"]) await work.edit(`src/${name}.ts`);
+    await work.explain({ title: "Stop the login loop", why: ["The cookie was late"] });
+    await shown(ledger);
+    await work.commit("1".repeat(40), "One of three", ["src/a.ts"]);
+    expect(await shown(ledger)).toEqual([["One of three", "completed", "1", ""], ["Stop the login loop", "attempted", "", "The cookie was late"]]);
+    // The other two are thrown away, so all that is left of that work is in the commit.
+    await work.recorder.discard(["src/b.ts", "src/c.ts"]);
+    expect(await shown(ledger)).toEqual([["Changes to src", "abandoned", "", ""], ["Stop the login loop", "completed", "1", "The cookie was late"]]);
+  });
+
   it("moves words the way a person left them, and leaves what both explanations said", async () => {
     const time = new TestTime();
     const ledger = await openTestLedger({ now: time.now });
