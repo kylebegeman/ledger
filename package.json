@@ -45,6 +45,10 @@
       "types": "./dist/embedded/entry/context.d.ts",
       "import": "./dist/embedded/entry/context.js"
     },
+    "./repository": {
+      "types": "./dist/embedded/entry/repository.d.ts",
+      "import": "./dist/embedded/entry/repository.js"
+    },
     "./unstable": {
       "types": "./dist/unstable.d.ts",
       "import": "./dist/unstable.js"

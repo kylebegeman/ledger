@@ -1,6 +1,9 @@
+import { execFile } from "node:child_process";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { builtinModules } from "node:module";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
+import { promisify } from "node:util";
 import { build } from "esbuild";
 import { describe, expect, it } from "vitest";
 import {
@@ -265,11 +268,13 @@ describe("repositories with a Markdown Ledger", { timeout: 30_000 }, () => {
 });
 
 describe("the package entry points", () => {
-  it.each(["engine", "capture", "sync", "context"])("%s runs from a single bundled file", async (name) => {
+  it.each(["engine", "capture", "sync", "context", "repository"])("%s runs from a single bundled file", { timeout: 30_000 }, async (name) => {
     const manifest = JSON.parse(await readFile("package.json", "utf8")) as { exports: Record<string, { import: string }> };
     expect(manifest.exports[`./${name}`]?.import).toBe(`./dist/embedded/entry/${name}.js`);
     const result = await build({
-      entryPoints: [`src/embedded/entry/${name}.ts`], bundle: true, write: false, metafile: true, platform: "node", format: "esm", logLevel: "silent",
+      entryPoints: [`src/embedded/entry/${name}.ts`], bundle: true, write: false, metafile: true, platform: "node", logLevel: "silent",
+      // The YAML parser is CommonJS on Node, so only the repository bridge needs a bundle that has require.
+      format: name === "repository" ? "cjs" : "esm", outfile: name === "repository" ? "bundle.cjs" : "bundle.mjs",
     });
     const output = Object.values(result.metafile.outputs)[0]!;
     const external = output.imports.map((item) => item.path.replace(/^node:/, ""));
@@ -277,6 +282,11 @@ describe("the package entry points", () => {
     // A host bundles these into one file, so nothing may be loaded relative to a module.
     expect(result.outputFiles[0]?.text).not.toContain("import.meta");
     expect(Object.keys(output.inputs).filter((file) => /src\/(?:render|reader|mcp|serve|engine|cli)/.test(file))).toEqual([]);
+    const file = path.join(await temporaryDirectory(), name === "repository" ? "bundle.cjs" : "bundle.mjs");
+    await writeFile(file, result.outputFiles[0]!.contents);
+    const source = await import(`../../src/embedded/entry/${name}.ts`);
+    const { stdout } = await promisify(execFile)(process.execPath, ["-e", `import(process.argv[1]).then((module) => console.log(Object.keys(module.default ?? module).sort().join()))`, pathToFileURL(file).href]);
+    expect(stdout.trim()).toBe(Object.keys(source).sort().join());
   });
 });
 

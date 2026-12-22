@@ -887,7 +887,8 @@ projects (decision D010). [EMBEDDED.md](EMBEDDED.md) describes its behavior;
 this section says where things live. It shares the parser, path patterns, and
 errors with the rest of Ledger and never imports the renderer, the MCP server,
 or anything that reads files beside its module, so a host can bundle it. A
-test builds each entry point and checks that.
+test bundles each entry point and runs the result. Only `/repository` loads the
+YAML parser.
 
 - `model.ts` defines events and records, `schema.ts` checks events from other
   replicas, and `identity.ts` holds ids, canonical hashing, and the hybrid
@@ -906,7 +907,7 @@ test builds each entry point and checks that.
   `gitHistory.ts` are capture. `briefing.ts` answers questions, `retention.ts`
   limits size, and `repository.ts` converts to and from Markdown records.
 
-`entry/` holds the four public entry points. `ledger memory` is a thin set of
+`entry/` holds the five public entry points. `ledger memory` is a thin set of
 operations over them with `workspace: "none"`, which keeps commands that take
 file paths off the HTTP API and out of delegation.
 
