@@ -611,7 +611,7 @@ describe("a host with a broken or hostile client", () => {
   it("bounds what a page holds, whatever the client asks for", async () => {
     const host = await openTestLedger();
     for (let index = 0; index < 60; index += 1) await host.append([{ activity: check(`npm test ${index}`, "failed"), output: `${index}${"x".repeat(250_000)}` }]);
-    const page = await createSyncHost(host).pull({ ledger: host.id, horizon: "", maxBytes: 1e12, maxEvents: 1e12 });
+    const page = await createSyncHost(host).pull({ protocol: 1, ledger: host.id, horizon: "", maxBytes: 1e12, maxEvents: 1e12 });
     expect(page.more).toBe(true);
     expect(JSON.stringify(page).length).toBeLessThan(9 * 1024 * 1024);
   });
