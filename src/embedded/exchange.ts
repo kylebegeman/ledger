@@ -15,6 +15,7 @@ import {
   isExpirable,
   sumText,
   type LedgerEntry,
+  type LedgerEntryState,
   type LedgerStore,
   type LedgerSum,
 } from "./store.js";
@@ -44,8 +45,8 @@ export interface ReadPageOptions {
   readonly after?: number;
   /** Leave out activity recorded before this clock, which the reader would not keep. */
   readonly horizon?: string;
-  /** Leave out entries the reader is known to have. */
-  readonly skip?: ReadonlySet<string>;
+  /** Leave out entries the reader is known to have, in the state it has them. */
+  readonly skip?: ReadonlyMap<string, LedgerEntryState>;
   readonly maxEvents?: number;
   readonly maxBytes?: number;
 }
@@ -134,7 +135,7 @@ class PageBuilder {
 
   /** Add an entry, or leave it out if the reader has no use for it. False when it has to wait for the next page. */
   async add({ id, event }: LedgerEntry): Promise<boolean> {
-    if (this.options.skip?.has(id) || (event && isExpirable(event.body) && event.clock < (this.options.horizon ?? ""))) return true;
+    if (this.options.skip?.get(id) === (event ? "held" : "erased") || (event && isExpirable(event.body) && event.clock < (this.options.horizon ?? ""))) return true;
     const added = new Map<string, string>();
     for (const hash of event ? eventBlobs(event.body) : []) {
       const data = this.blobs.has(hash) ? undefined : await this.ledger.store.blob(hash);
