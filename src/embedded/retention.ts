@@ -38,7 +38,7 @@ const pageSize = 500;
 export async function maintainLedger(ledger: Ledger, options: MaintainOptions): Promise<LedgerMaintenanceReport> {
   return ledger.transact(async () => {
     const { store } = ledger;
-    await ledger.finishScrub();
+    await ledger.scrub();
     const now = ledger.now();
     const bytesBefore = (await store.stats()).bytes;
     const held = await unsentFrom(ledger, options.keepUnsent === true);

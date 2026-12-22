@@ -48,12 +48,13 @@ import {
   eventSubject,
   storeConflict,
   type LedgerFindQuery,
+  type LedgerFoundRow,
   type LedgerStore,
   type LedgerStoreBatch,
   type LedgerStoreStats,
   type LedgerTermCount,
 } from "./store.js";
-import { queryTokens, tokenize } from "./text.js";
+import { queryTokens, tokenize, wellFormed } from "./text.js";
 
 export interface OpenLedgerOptions {
   readonly store: LedgerStore;
@@ -161,6 +162,11 @@ export interface LedgerStatus {
   readonly gaps: number;
   /** Activity recorded before this has expired here. */
   readonly expiredBefore?: string;
+  /**
+   * Erased text may still be in the file, because another process was reading
+   * it. Opening the Ledger, maintaining it, or erasing again clears it.
+   */
+  readonly uncleared: boolean;
 }
 
 export interface LedgerChangeNotice {
@@ -255,7 +261,7 @@ export class Ledger {
       await this.commit({ meta: { numbering: options.numbering ? "on" : "off" } });
       this.numbers = options.numbering;
     }
-    await this.finishScrub();
+    await this.clear();
   }
 
   /**
@@ -348,7 +354,7 @@ export class Ledger {
    * open tries again.
    */
   async scrub(): Promise<void> {
-    this.unclean = false;
+    if (!(await this.store.meta(scrubKey))) return;
     if (await this.compact({ scrub: true })) await this.commit({ meta: { [scrubKey]: null } });
   }
 
@@ -537,18 +543,23 @@ export class Ledger {
       for (const id of [...touched].sort()) if (!(await storedRecord(this.store, id))) records.push(id);
       return { events: events.length, records };
     });
-    await this.transact(() => this.scrubIfMarked());
+    await this.transact(() => this.clearRemoved());
     return result;
   }
 
-  /** @internal Clear what an earlier attempt left, because it was cut off or another process was reading. */
-  async finishScrub(): Promise<void> {
-    if (await this.store.meta(scrubKey)) await this.scrub();
+  /** @internal Clear what this process removed, once its change is stored. */
+  async clearRemoved(): Promise<void> {
+    if (this.unclean) await this.clear();
   }
 
-  /** @internal Clear what this process removed, once its change is stored. */
-  async scrubIfMarked(): Promise<void> {
-    if (this.unclean) await this.scrub();
+  /** The removal itself is stored by now, so a problem here is not the caller's. The mark stays, and maintenance reports it. */
+  private async clear(): Promise<void> {
+    try {
+      await this.scrub();
+    } catch (error) {
+      if (error instanceof LedgerError && error.code === "store-conflict") throw error;
+    }
+    this.unclean = false;
   }
 
   /**
@@ -672,8 +683,9 @@ export class Ledger {
   }
 
   async status(): Promise<LedgerStatus> {
-    const [stats, conflicted, gaps, horizon, ...computers] = await Promise.all([
+    const [stats, unclear, conflicted, gaps, horizon, ...computers] = await Promise.all([
       this.store.stats(),
+      this.store.meta(scrubKey),
       this.store.find({ scope: "record", all: ["conflict"], limit: maxLimit }),
       this.store.find({ scope: "activity", all: ["type:gap"], limit: maxLimit }),
       this.horizon(),
@@ -689,6 +701,7 @@ export class Ledger {
       stats,
       conflicts: conflicted.length,
       gaps: gaps.length,
+      uncleared: unclear !== undefined,
       ...(horizon ? { expiredBefore: new Date(Number(horizon.slice(0, clockAt(0).length))).toISOString() } : {}),
     };
   }
@@ -914,17 +927,17 @@ export class Ledger {
     return parseEventBody(this.sanitize(body));
   }
 
-  /** @internal What a value looks like once stored: redacted, and without undefined fields. */
+  /** @internal What a value looks like once stored: redacted, in whole characters, and without undefined fields. */
   sanitize<T>(input: T): T {
     const visit = (value: unknown, key: string): unknown => {
-      if (identityKeys.has(key) && (typeof value === "string" || Array.isArray(value))) return value;
-      if (Array.isArray(value)) return value.map((item) => visit(item, ""));
+      if (typeof value === "string") return wellFormed(identityKeys.has(key) ? value : this.redact(value));
+      if (Array.isArray(value)) return value.map((item) => visit(item, identityKeys.has(key) && typeof item === "string" ? key : ""));
       if (value !== null && typeof value === "object") {
         return Object.fromEntries(
-          Object.entries(value).flatMap(([name, item]) => (item === undefined ? [] : [[name, visit(item, name)]])),
+          Object.entries(value).flatMap(([name, item]) => (item === undefined ? [] : [[wellFormed(name), visit(item, name)]])),
         );
       }
-      return typeof value === "string" ? this.redact(value) : value;
+      return value;
     };
     return visit(input, "") as T;
   }
@@ -943,38 +956,32 @@ export class Ledger {
     return (await this.store.find(query)).flatMap((row) => (row.doc ? [JSON.parse(row.doc) as LedgerRecord] : []));
   }
 
-  /** Page through index rows. The first group of alternatives runs in the store, the rest filter its rows. */
   private async page<T>(
     query: { readonly since?: string; readonly until?: string; readonly order?: "newest" | "oldest"; readonly cursor?: string; readonly limit?: number },
     base: Pick<LedgerFindQuery, "scope" | "all" | "tokens">,
     choices: readonly (readonly string[])[],
-    map: (row: Awaited<ReturnType<LedgerStore["find"]>>[number]) => T | undefined,
+    map: (row: LedgerFoundRow) => T | undefined,
   ): Promise<LedgerPage<T>> {
     const limit = Math.min(Math.max(1, query.limit ?? defaultLimit), maxLimit);
     const order = query.order ?? "newest";
-    const [first, ...rest] = choices;
-    let from = query.since ? clockAt(Date.parse(query.since)) : undefined;
-    let before = query.until ? clockAt(Date.parse(query.until)) : undefined;
-    if (query.cursor) {
-      if (!parseClock(query.cursor)) throw new LedgerError("invalid-argument", "Invalid page cursor");
-      // "~" sorts after every clock character, so the row at the cursor is not repeated.
-      if (order === "newest") before = query.cursor;
-      else from = `${query.cursor}~`;
-    }
-    const items: T[] = [];
-    for (;;) {
-      const rows = await this.store.find({ ...base, ...(first ? { any: first } : {}), from, before, order, limit: limit + 1 });
-      for (const [index, row] of rows.entries()) {
-        const item = rest.every((terms) => terms.some((term) => row.terms.includes(term))) ? map(row) : undefined;
-        if (item !== undefined) items.push(item);
-        if (items.length === limit) return index < rows.length - 1 ? { items, next: row.clock } : { items };
-      }
-      const last = rows.at(-1);
-      if (!last || rows.length <= limit) return { items };
-      if (order === "newest") before = last.clock;
-      else from = `${last.clock}~`;
-    }
+    const rows = await this.store.find({
+      ...base,
+      ...(choices.length > 0 ? { any: choices } : {}),
+      ...(query.since ? { from: clockAt(Date.parse(query.since)) } : {}),
+      ...(query.until ? { before: clockAt(Date.parse(query.until)) } : {}),
+      ...(query.cursor ? { after: readCursor(query.cursor) } : {}),
+      order,
+      limit: limit + 1,
+    });
+    const last = rows.length > limit ? rows[limit - 1] : undefined;
+    return { items: rows.slice(0, limit).flatMap((row) => map(row) ?? []), ...(last ? { next: `${last.clock}/${last.id}` } : {}) };
   }
+}
+
+function readCursor(cursor: string): { readonly clock: string; readonly id: string } {
+  const [clock, id, ...rest] = cursor.split("/");
+  if (!clock || !parseClock(clock) || !id || rest.length > 0) throw new LedgerError("invalid-argument", "Invalid page cursor");
+  return { clock, id };
 }
 
 function scoreRecord(record: LedgerRecord, tokens: readonly string[]): number {

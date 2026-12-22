@@ -135,7 +135,7 @@ const recordBase = {
   symbols: list(shortText).optional(),
   docs: list(pathText).optional(),
   tags: list(idText, 200).optional(),
-  relations: list(relation, 500).optional(),
+  relations: list(relation, 200).optional(),
   evidence: list(evidence, 1_000).optional(),
   origin,
 };
@@ -230,8 +230,12 @@ const eventEnvelope = z.strictObject({
   body: z.looseObject({ kind: z.string().min(1).max(40) }),
 });
 
+/** Deepest nesting an event may have. Nothing Ledger writes comes near it, and some readers have limits of their own. */
+const maxDepth = 40;
+
 /** Check a body this replica is about to write. */
 export function parseEventBody(body: unknown): LedgerEventBody {
+  if (isDeeperThan(body, maxDepth - 1)) throw new LedgerError("resource-limit-exceeded", "Ledger event is nested too deeply");
   const result = eventBody.safeParse(body);
   if (!result.success) {
     throw new LedgerError("invalid-argument", `Invalid Ledger event: ${firstIssue(result.error)}`);
@@ -251,8 +255,8 @@ export function isUnderstood(body: LedgerEventBody): boolean {
   return known;
 }
 
-/** Deepest nesting an event may have. Nothing Ledger writes comes near it, and some readers have limits of their own. */
-const maxDepth = 40;
+/** JSON escapes half of a surrogate pair, and leaves a whole one as it is. */
+const halfCharacter = /(?<!\\)(?:\\\\)*\\ud[89a-f]/;
 
 /** Check an event from another replica: its envelope, its clock, its size, and that its id is its own. */
 export function parseEvent(input: unknown): LedgerEvent {
@@ -263,9 +267,12 @@ export function parseEvent(input: unknown): LedgerEvent {
   }
   const event = result.data as unknown as LedgerEvent;
   if (!parseClock(event.clock)?.random) throw new LedgerError("invalid-argument", "Invalid Ledger event: clock is not a full clock");
-  if (Buffer.byteLength(JSON.stringify(event)) > maxEventBytes * 2) {
+  const text = JSON.stringify(event);
+  if (Buffer.byteLength(text) > maxEventBytes * 2) {
     throw new LedgerError("resource-limit-exceeded", `Ledger event exceeds ${maxEventBytes * 2} bytes`);
   }
+  // Stores would keep half a character in different ways, and then disagree about what has the same name.
+  if (halfCharacter.test(text)) throw new LedgerError("invalid-argument", "Invalid Ledger event: text is not valid Unicode");
   if (eventId(event) !== event.id) {
     throw new LedgerError("integrity-baseline-invalid", `Ledger event ${event.id} does not match its id`);
   }

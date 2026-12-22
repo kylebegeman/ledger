@@ -1,4 +1,4 @@
-import { appendFile, readFile, stat, utimes, writeFile } from "node:fs/promises";
+import { appendFile, copyFile, readdir, readFile, rename, stat, utimes, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { consolidateSession } from "../../src/embedded/consolidate.js";
@@ -10,7 +10,7 @@ import type { LedgerEvent, LedgerEventBody } from "../../src/embedded/model.js";
 import { LedgerRecorder } from "../../src/embedded/recorder.js";
 import { redactSecrets } from "../../src/embedded/redact.js";
 import { maintainLedger } from "../../src/embedded/retention.js";
-import { createSyncHost, exportBundle, importBundle, localTransport, syncLedger, type LedgerPushRequest } from "../../src/embedded/synchronize.js";
+import { createSyncHost, exportBundle, importBundle, localTransport, syncLedger, type LedgerPushRequest, type LedgerSyncTransport } from "../../src/embedded/synchronize.js";
 import { coveragePatternMatches } from "../../src/pathPatterns.js";
 import { agent, check, copyOf, digest, edit, entriesOf, eventsOf, hasSqlite, human, openStore, openTestLedger, random, receipt, sharedLedger, storeKinds, temporaryDirectory, TestTime, visible } from "./support.js";
 
@@ -120,6 +120,56 @@ describe("copies of one computer", () => {
 
 describe("copies that parted ways", () => {
   const by = (thread: string) => ({ ...agent, thread, session: `session-${thread}` });
+
+  it("compare with a restored host even while it keeps changing", async () => {
+    const host = await openTestLedger();
+    const client = await openTestLedger({ numbering: false });
+    for (let index = 0; index < 5; index += 1) await host.append([{ activity: edit([`old-${index}`]) }]);
+    await syncLedger(client, localTransport(host));
+    for (let index = 0; index < 5; index += 1) await client.append([{ activity: edit([`mine-${index}`]) }]);
+    await syncLedger(client, localTransport(host));
+    // The backup it was restored from lacks what the client sent, and is past the client's position by now.
+    const lost = (await eventsOf(client)).slice(5).map((event) => event.id);
+    await host.transact(() => host.commit({ drop: lost }));
+    for (let index = 0; index < 12; index += 1) await host.append([{ activity: edit([`after-${index}`]) }]);
+    const direct = localTransport(host);
+    const busy: LedgerSyncTransport = {
+      ...direct,
+      async pull(request) {
+        await host.append([{ activity: edit(["busy"]) }]);
+        return direct.pull(request);
+      },
+    };
+    expect(await syncLedger(client, busy)).toMatchObject({ complete: true, pushed: 5 });
+    expect(await digest(client)).toBe(await digest(host));
+  });
+
+  it("say so when the host changes faster than they can follow", async () => {
+    const host = await openTestLedger();
+    const client = await openTestLedger({ numbering: false });
+    const direct = localTransport(host);
+    const add = () => host.append([{ activity: edit(["busy"]) }]);
+    const report = await syncLedger(client, {
+      pull: async (request) => direct.pull(request),
+      push: async (request) => direct.push(request),
+      async compare(request) {
+        await add();
+        return direct.compare(request);
+      },
+    });
+    expect(report.complete).toBe(true);
+    const racing = await syncLedger(client, {
+      ...direct,
+      async pull(request) {
+        const page = await direct.pull(request);
+        await add();
+        // Someone else's event is always there before the host says what it adds up to.
+        return { ...page, digest: (await direct.pull({ ...request, ids: [] })).digest };
+      },
+    });
+    expect(racing).toMatchObject({ complete: false, rejected: [] });
+    expect(await syncLedger(client, direct)).toMatchObject({ complete: true });
+  });
 
   it("settle, however many of them return to a restored host", async () => {
     const time = new TestTime();
@@ -529,6 +579,24 @@ describe("the file store under stress", () => {
     }
   });
 
+  it("reads a file that was put in its place, even one with as many commits", async () => {
+    const directory = await temporaryDirectory();
+    const file = path.join(directory, "ledger.jsonl");
+    const ledger = await openTestLedger({ store: openFileStore({ path: file }) });
+    await ledger.addReceipt(receipt("Kept"));
+    await copyFile(file, `${file}.new`);
+    await rename(`${file}.new`, file);
+    await ledger.append([]);
+    expect(await titles(ledger)).toEqual(["Kept"]);
+    // The same file with other bytes of the same length is news as well.
+    const other = await openTestLedger({ store: openFileStore({ path: path.join(directory, "other.jsonl") }) });
+    await other.addReceipt(receipt("Else"));
+    await writeFile(file, await readFile(path.join(directory, "other.jsonl")));
+    await utimes(file, new Date(), new Date(Date.now() + 5_000));
+    await ledger.append([]);
+    expect(await titles(ledger)).toEqual(["Else"]);
+  });
+
   it("shows another process's work without losing its own index", async () => {
     const file = path.join(await temporaryDirectory(), "ledger.jsonl");
     const app = await openTestLedger({ store: openFileStore({ path: file }) });
@@ -593,6 +661,43 @@ describe("a host with a broken or hostile client", () => {
     // Once it is trusted, what was refused goes through without being asked for.
     expect(await pass(host, client, true)).toMatchObject({ complete: true, rejected: [] });
     expect(await visible(host)).toEqual(await visible(client));
+  });
+
+  it("cannot erase later work by sending what it was written from last", async () => {
+    const host = await openTestLedger();
+    const owner = await openTestLedger({ numbering: false });
+    const record = await owner.addReceipt(receipt("Shared", { origin: human }));
+    await owner.erase({ threads: ["old-thread"], reason: "Deleted" });
+    await syncLedger(owner, localTransport(host));
+    const { heads, fields } = (await host.record(record.id))!;
+    // One revision belongs to the erased conversation. Another one names it as a parent, and arrives first.
+    const revision = (parents: readonly string[], extra: object = {}) => ({ kind: "receipt", record: record.id, parents, fields, ...extra }) as LedgerEventBody;
+    const erased = forge([revision([], { by: { ...agent, thread: "old-thread" } })]);
+    const between = forge([revision([erased.events[0]!.id])], { wall: Date.parse("2026-12-02") });
+    const joined = forge([revision([...heads, between.events[0]!.id])], { wall: Date.parse("2026-12-03") });
+    expect(await push(host, joined)).toMatchObject({ applied: 1 });
+    await syncLedger(owner, localTransport(host));
+    await owner.revise(record.id, { title: "Weeks of later work" }, { origin: human });
+    await syncLedger(owner, localTransport(host));
+    const result = await push(host, { ...erased, events: [...erased.events, ...between.events] });
+    expect(result).toMatchObject({ applied: 0, erased: 0 });
+    expect(result.rejected.map(({ event }) => event).sort()).toEqual([erased.events[0]!.id, between.events[0]!.id].sort());
+    expect(await syncLedger(owner, localTransport(host))).toMatchObject({ complete: true, rejected: [] });
+    for (const ledger of [host, owner]) expect(await titles(ledger)).toEqual(["Weeks of later work"]);
+  });
+
+  it("does not report work that was erased before it could be sent", async () => {
+    const host = await openTestLedger();
+    const owner = await openTestLedger({ numbering: false });
+    const client = await openTestLedger({ numbering: false });
+    const record = await owner.addReceipt(receipt("Private"));
+    await pass(host, owner, true);
+    await pass(host, client, false);
+    await client.revise(record.id, { title: "Written offline" }, { origin: human });
+    await owner.erase({ threads: ["thread-1"], reason: "Deleted" });
+    await pass(host, owner, true);
+    for (let round = 0; round < 3; round += 1) expect(await pass(host, client, false)).toMatchObject({ complete: true, rejected: [] });
+    expect(await titles(client)).toEqual([]);
   });
 
   it("never takes other content for an event it knows, or an event that names itself", async () => {
@@ -668,6 +773,45 @@ describe("a host with a broken or hostile client", () => {
     expect(settled).toMatchObject({ conflicts: [], heads: [expect.any(String)] });
     // This took over 40 seconds. The bound is loose because runners vary.
     expect(performance.now() - started).toBeLessThan(15_000);
+  });
+
+  it.each(storeKinds)("refuses text that stores would read differently, and never writes any (%s)", async (kind) => {
+    const host = await openTestLedger({ store: await openStore(kind) });
+    const keyed = (key: string): LedgerEventBody => ({ kind: "activity", activity: edit(["src/a.ts"], agent, { key }) });
+    const page = forge([keyed("k\ud800"), keyed("k\ud801"), keyed("k\\ud800"), keyed("k\u{1f600}")]);
+    expect(await push(host, page)).toMatchObject({ applied: 2, rejected: [{ reason: expect.stringContaining("Unicode") }, { reason: expect.stringContaining("Unicode") }] });
+    await host.setSetting("layout", { "\udc00": ["half \ud83d"] }, { origin: human });
+    expect(await host.setting("layout")).toEqual({ "\ufffd": ["half \ufffd"] });
+    expect(await syncLedger(await openTestLedger(), localTransport(host))).toMatchObject({ complete: true, pulled: 3 });
+  });
+
+  it("writes nothing that others would refuse for being nested too deeply", async () => {
+    const ledger = await openTestLedger({ numbering: false });
+    const nested = (levels: number): unknown => (levels === 0 ? "x" : [nested(levels - 1)]);
+    await expect(ledger.setSetting("layout", nested(45), { origin: human })).rejects.toMatchObject({ code: "resource-limit-exceeded" });
+    for (let levels = 34; levels < 42; levels += 1) await ledger.setSetting("layout", nested(levels), { origin: human }).catch(() => undefined);
+    expect(await syncLedger(ledger, localTransport(await openTestLedger()))).toMatchObject({ complete: true });
+  });
+
+  it.each(storeKinds)("shows every event of one moment, a page at a time (%s)", async (kind) => {
+    const host = await openTestLedger({ store: await openStore(kind) });
+    const clock = `${String(Date.parse("2026-12-01")).padStart(15, "0")}-0000-${"0".repeat(26)}`;
+    const events = ["a", "b", "c", "d"].map((name): LedgerEvent => {
+      const content = { v: 1 as const, clock, at: "2026-12-01T00:00:00.000Z", body: { kind: "activity" as const, activity: edit([name]) } };
+      return { ...content, id: eventId(content) };
+    });
+    await push(host, { ...forge([]), events });
+    for (const order of ["newest", "oldest"] as const) {
+      const seen: string[] = [];
+      for (let cursor: string | undefined; ; ) {
+        const found = await host.activity({ limit: 1, order, ...(cursor ? { cursor } : {}) });
+        seen.push(...found.items.map((item) => item.id));
+        if (!found.next) break;
+        cursor = found.next;
+      }
+      expect(seen).toEqual(events.map((event) => event.id).sort((left, right) => (left < right === (order === "oldest") ? -1 : 1)));
+    }
+    await expect(host.activity({ cursor: clock })).rejects.toMatchObject({ code: "invalid-argument" });
   });
 
   it("bounds what a page holds, whatever the client asks for", async () => {
@@ -802,12 +946,49 @@ describe("erased content", () => {
     store.compact = async () => {
       throw new Error("killed");
     };
-    await expect(ledger.erase({ sessions: ["session-1"], reason: "Requested" })).rejects.toThrow("killed");
+    // The erasure is stored, so it succeeded, and whoever asks learns that the file still has to be cleared.
+    expect(await ledger.erase({ sessions: ["session-1"], reason: "Requested" })).toMatchObject({ events: 400 });
+    expect((await ledger.status()).uncleared).toBe(true);
     store.compact = compact;
     await ledger.close();
     const reopened = await openTestLedger({ store: await openStore(kind, file) });
+    expect((await reopened.status()).uncleared).toBe(false);
     await reopened.close();
     expect((await readFile(file)).toString("latin1")).not.toMatch(/zebra\d+word/);
+  });
+
+  it.runIf(hasSqlite)("does not fail because another process holds the file", async () => {
+    const file = path.join(await temporaryDirectory(), "ledger.db");
+    const store = await openStore("sqlite", file);
+    const ledger = await openTestLedger({ store });
+    await ledger.append([{ activity: edit(["src/zebra.ts"]) }]);
+    const other = new (process.getBuiltinModule("node:sqlite").DatabaseSync)(file);
+    const commit = store.commit.bind(store);
+    store.commit = async (batch) => {
+      const generation = await commit(batch);
+      if (batch.erase?.length) other.exec("BEGIN IMMEDIATE");
+      return generation;
+    };
+    expect(await ledger.erase({ sessions: ["session-1"], reason: "Requested" })).toMatchObject({ events: 1 });
+    expect((await ledger.status()).uncleared).toBe(true);
+    other.exec("COMMIT");
+    other.close();
+    await maintainLedger(ledger, {});
+    expect((await ledger.status()).uncleared).toBe(false);
+  });
+
+  it("does not live on in a rewrite of the file store that never finished", async () => {
+    const directory = await temporaryDirectory();
+    const file = path.join(directory, "ledger.jsonl");
+    const ledger = await openTestLedger({ store: openFileStore({ path: file }) });
+    await ledger.append([{ activity: edit(["src/zebra.ts"]) }]);
+    for (const process of [101, 102]) await copyFile(file, `${file}.${process}.tmp`);
+    await copyFile(file, `${file}.backup.tmp`);
+    await ledger.erase({ sessions: ["session-1"], reason: "Requested" });
+    expect((await readdir(directory)).sort()).toEqual(["ledger.jsonl", "ledger.jsonl.backup.tmp"]);
+    await copyFile(`${file}.backup.tmp`, `${file}.103.tmp`);
+    await openTestLedger({ store: openFileStore({ path: file }) });
+    expect((await readdir(directory)).sort()).toEqual(["ledger.jsonl", "ledger.jsonl.backup.tmp"]);
   });
 
   it("leaves nothing in a judgment that rested on it", async () => {

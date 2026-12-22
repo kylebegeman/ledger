@@ -34,6 +34,8 @@ export interface LedgerTruth {
   /** The record whose relation set this status. */
   readonly source?: string;
   readonly scope?: readonly string[];
+  /** Records judge each other in a circle here, so none of them came first. */
+  readonly circular?: true;
 }
 
 interface LedgerRecordBase {
@@ -333,16 +335,16 @@ interface Judgment {
  * Records can judge each other in a circle. There is no first one to decide
  * then, so every judgment made from inside a circle counts. That rule, like the
  * rest, depends only on the events and not on where the calculation starts, and
- * the work grows with the number of judgments.
+ * the work grows with the number of judgments. What it finds is added to `truths`,
+ * and what is there already is not worked out again.
  */
-export async function resolveTruths(ids: Iterable<string>, graph: TruthGraph): Promise<ReadonlyMap<string, LedgerTruth>> {
-  const wanted = [...new Set(ids)];
+export async function resolveTruths(ids: Iterable<string>, graph: TruthGraph, truths: Map<string, LedgerTruth> = new Map()): Promise<ReadonlyMap<string, LedgerTruth>> {
   const judgments = new Map<string, readonly Judgment[]>();
   const records = new Map<string, FoldedRecord>();
   const judged = new Map<string, string[]>();
-  for (const queue = [...wanted]; queue.length > 0; ) {
+  for (const queue = [...ids]; queue.length > 0; ) {
     const id = queue.pop() as string;
-    if (judgments.has(id)) continue;
+    if (truths.has(id) || judgments.has(id)) continue;
     const record = await graph.record(id);
     if (!record) {
       judgments.set(id, []);
@@ -358,11 +360,11 @@ export async function resolveTruths(ids: Iterable<string>, graph: TruthGraph): P
       if (!judgments.has(source)) queue.push(source);
     }
   }
-  const truths = new Map<string, LedgerTruth>();
+  const settled = (id: string): boolean => truths.has(id) && truths.get(id)?.circular !== true;
   const waiting = new Map<string, number>();
   const ready: string[] = [];
   for (const id of records.keys()) {
-    const sources = new Set((judgments.get(id) ?? []).flatMap((item) => (item.source ? [item.source] : [])));
+    const sources = new Set((judgments.get(id) ?? []).flatMap((item) => (item.source && !settled(item.source) ? [item.source] : [])));
     waiting.set(id, sources.size);
     if (sources.size === 0) ready.push(id);
   }
@@ -374,9 +376,8 @@ export async function resolveTruths(ids: Iterable<string>, graph: TruthGraph): P
       if (left === 0) ready.push(target);
     }
   }
-  // What is left is in a circle, or judged from one. Decide each against the settled truths alone.
-  const settled = new Map(truths);
-  for (const [id, record] of records) if (!settled.has(id)) truths.set(id, decide(record, judgments.get(id) ?? [], settled));
+  // What is left is in a circle, or judged from one.
+  for (const [id, record] of records) if (!truths.has(id)) truths.set(id, { ...decide(record, judgments.get(id) ?? [], truths), circular: true });
   return truths;
 }
 
@@ -413,11 +414,13 @@ function judgmentsOf(record: FoldedRecord, sources: readonly FoldedRecord[]): re
   return judgments;
 }
 
+/** Whether a record no longer holds, so its judgments of others do not count. Nothing inside a circle is decided well enough for that. */
+export function isVoid(truth: LedgerTruth | undefined): boolean {
+  return (truth?.status === "reverted" || truth?.status === "invalidated") && truth.circular !== true;
+}
+
 function decide(record: FoldedRecord, judgments: readonly Judgment[], truths: ReadonlyMap<string, LedgerTruth>): LedgerTruth {
-  const counted = judgments.filter(({ source }) => {
-    const status = source ? truths.get(source)?.status : undefined;
-    return status !== "reverted" && status !== "invalidated";
-  });
+  const counted = judgments.filter(({ source }) => source === undefined || !isVoid(truths.get(source)));
   const answered = new Set(counted.flatMap((item) => item.answers));
   let latest: Judgment | undefined;
   for (const item of counted) {
@@ -502,7 +505,6 @@ export function recordIndexRow(record: LedgerRecord): LedgerIndexRow {
   const { fields } = record;
   const origin = fields.origin;
   const terms = new Set<string>([
-    `id:${record.id}`,
     `kind:${record.kind}`,
     `status:${record.truth.status}`,
     ...(isInForce(record.truth.status) ? ["in-force"] : []),

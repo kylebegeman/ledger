@@ -7,6 +7,7 @@ import { isUnderstood, maxBlobBytes, parseEvent } from "./schema.js";
 import {
   addId,
   addSums,
+  childName,
   clockedBlobs,
   dayPart,
   emptySum,
@@ -199,11 +200,9 @@ export async function applyPage(ledger: Ledger, page: LedgerSyncPage, options: A
     if (typeof id === "string" && isEventId(id)) erased.add(id);
     else refuse(id, "Not an event id");
   }
-  return ledger.transact(async () => {
-    const result = await store(ledger, page, events, erased, refused, options);
-    await ledger.scrubIfMarked();
-    return result;
-  });
+  const result = await ledger.transact(() => store(ledger, page, events, erased, refused, options));
+  await ledger.transact(() => ledger.clearRemoved());
+  return result;
 }
 
 async function store(
@@ -238,6 +237,14 @@ async function store(
 
   const { removed, refusedContent } = await erasedBy(ledger, arriving, gone);
   const kept = arriving.filter((event) => !refusedContent.has(event.id));
+  if (options.erasures === false && removed.size > 0) {
+    // Remembering one of these as erased would take the stored revisions written from it along.
+    for (const id of await parentsOfStored(store, arriving, refusedContent)) {
+      refusedContent.delete(id);
+      rejected.push({ event: id, reason: "This client may not erase history" });
+    }
+    removed.clear();
+  }
   const erase = new Set([...gone, ...removed.keys(), ...refusedContent]);
   for (const event of kept) if (!ledger.observe(event)) skewed += 1;
   const wanted = new Set(kept.flatMap((event) => eventBlobs(event.body)));
@@ -268,7 +275,7 @@ async function erasedBy(
   ledger: Ledger,
   arriving: readonly LedgerEvent[],
   gone: ReadonlySet<string>,
-): Promise<{ readonly removed: ReadonlyMap<string, LedgerEvent>; readonly refusedContent: ReadonlySet<string> }> {
+): Promise<{ readonly removed: Map<string, LedgerEvent>; readonly refusedContent: Set<string> }> {
   const { store } = ledger;
   const removed = new Map<string, LedgerEvent>();
   const refusedContent = new Set<string>();
@@ -295,6 +302,20 @@ async function erasedBy(
     else removed.set(id, event);
   }
   return { removed, refusedContent };
+}
+
+/** Which of the refused events a stored revision was written from, directly or through others that arrive with it. */
+async function parentsOfStored(store: LedgerStore, arriving: readonly LedgerEvent[], refused: ReadonlySet<string>): Promise<ReadonlySet<string>> {
+  const parents = new Map(arriving.map((event) => [event.id, eventParents(event.body)]));
+  const found = new Set<string>();
+  const queue: string[] = [];
+  for (const id of refused) if ((await store.named(childName(id), 1)).length > 0) queue.push(id);
+  for (let id = queue.pop(); id !== undefined; id = queue.pop()) {
+    if (found.has(id)) continue;
+    found.add(id);
+    queue.push(...(parents.get(id) ?? []).filter((parent) => refused.has(parent)));
+  }
+  return found;
 }
 
 function checkPage(ledger: Ledger, page: LedgerSyncPage, options: ApplyPageOptions): void {
