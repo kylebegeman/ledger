@@ -59,9 +59,12 @@ export function filterFiles(files: readonly LedgerFileChange[], policy: LedgerCa
   return files.flatMap((file): LedgerFileChange[] => {
     const kind = classifyPath(file.path, policy);
     if (kind === "ignored") return [];
-    if (kind === "source") return [file];
-    const { patch: _patch, symbols: _symbols, ...rest } = file;
-    return [{ ...rest, omitted: kind }];
+    // A rename's diff also shows what the file was before, so its old name decides too.
+    const before = file.previousPath === undefined ? "source" : classifyPath(file.previousPath, policy);
+    if (kind === "source" && before !== "ignored" && before !== "secret") return [file];
+    const { patch: _patch, symbols: _symbols, previousPath, ...rest } = file;
+    if (before === "ignored") return [{ ...rest, kind: "added", omitted: kind === "source" ? "excluded" : kind }];
+    return [{ ...rest, ...(previousPath === undefined ? {} : { previousPath }), omitted: before === "secret" ? "secret" : (kind as "secret" | "generated" | "binary") }];
   });
 }
 

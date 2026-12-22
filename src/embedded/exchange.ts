@@ -1,10 +1,8 @@
 import { LedgerError } from "../machine.js";
-import { canonicalJson, sha256 } from "./identity.js";
+import { canonicalJson, linkAfter, sha256 } from "./identity.js";
 import { ErasureFilter, erasedDescendants } from "./indexing.js";
 import type { Ledger } from "./ledger.js";
 import {
-  eventId,
-  parseEventId,
   shortHash,
   shortHashLength,
   type LedgerEvent,
@@ -13,7 +11,7 @@ import {
   type LedgerWithheldRange,
 } from "./model.js";
 import { isUnderstood, maxBlobBytes, maxRangeEvents, parseEvent, parseWithheldRange } from "./schema.js";
-import { clockedBlobs, eventBlobs, eventParents, mergeRanges, rangeHash, sliceRange, withheldAt, withholdEvents } from "./store.js";
+import { clockedBlobs, eventBlobs, eventParents, mergeRanges, placeOf, rangeLink, sliceRange, withheldAt, withholdEvents } from "./store.js";
 
 export const ledgerSyncProtocol = 1 as const;
 
@@ -27,8 +25,6 @@ export interface LedgerSyncPage {
   readonly blobs: readonly { readonly hash: string; readonly data: string }[];
   /** Where each log the sender holds ends. */
   readonly heads: LedgerHeads;
-  /** Replicas the sender writes, or wrote, itself. */
-  readonly owned: readonly string[];
   /** Replicas whose history differs from the reader's, which are left out of the page. */
   readonly divergences: readonly LedgerDivergence[];
   readonly more: boolean;
@@ -84,7 +80,11 @@ export const maxPageEvents = 2_000;
 const maxPageRanges = 20_000;
 
 /** Read what a replica is missing. A page always makes progress, however large one event is. */
-export async function readPage(ledger: Ledger, options: ReadPageOptions): Promise<LedgerSyncPage> {
+export function readPage(ledger: Ledger, options: ReadPageOptions): Promise<LedgerSyncPage> {
+  return ledger.transact(() => ledger.consistent(() => collectPage(ledger, options)));
+}
+
+async function collectPage(ledger: Ledger, options: ReadPageOptions): Promise<LedgerSyncPage> {
   const { store } = ledger;
   const maxEvents = Math.min(Math.max(1, options.maxEvents ?? defaultPageEvents), maxPageEvents);
   const maxBytes = Math.max(1, options.maxBytes ?? defaultPageBytes);
@@ -101,7 +101,7 @@ export async function readPage(ledger: Ledger, options: ReadPageOptions): Promis
   for (const [replica, head] of Object.entries(heads)) {
     if (options.exclude?.includes(replica)) continue;
     const since = options.since[replica];
-    if (since && since.seq > 0 && since.seq <= head.seq && (await store.hashAt(replica, since.seq)) !== since.hash) {
+    if (since && since.seq > 0 && since.seq <= head.seq && (await store.linkAt(replica, since.seq)) !== since.link) {
       divergences.push({ replica, seq: since.seq });
       continue;
     }
@@ -113,7 +113,7 @@ export async function readPage(ledger: Ledger, options: ReadPageOptions): Promis
     while (next <= head.seq && !more) {
       const range = withheldAt(ranges, replica, next);
       if (range) {
-        const size = (range.last - next + 1) * shortHashLength + 150;
+        const size = (range.last - next + 1) * (shortHashLength + (range.ids ? 33 : 0)) + 150;
         if (full(size)) {
           more = true;
           break;
@@ -152,7 +152,6 @@ export async function readPage(ledger: Ledger, options: ReadPageOptions): Promis
     withheld,
     blobs: [...blobs].map(([hash, data]) => ({ hash, data })),
     heads,
-    owned: ledger.ownedReplicas,
     divergences,
     more,
   };
@@ -194,7 +193,7 @@ export async function applyPage(ledger: Ledger, page: LedgerSyncPage, options: A
     }
   }
   const items = itemsByReplica(incoming, mergeRanges(page.withheld.map(parseWithheldRange)));
-  const result = await ledger.transact(() => applyItems(ledger, page, items, unreadable, options.replicas));
+  const result = await ledger.transact(() => applyItems(ledger, page, items, unreadable, options));
   await ledger.transact(() => ledger.scrubIfMarked());
   return result;
 }
@@ -204,15 +203,17 @@ async function applyItems(
   page: LedgerSyncPage,
   itemsOf: ReadonlyMap<string, readonly LogItem[]>,
   unreadable: readonly LedgerRejection[],
-  allowed: readonly string[] | undefined,
+  options: ApplyPageOptions,
 ): Promise<LedgerApplyResult> {
   const { store } = ledger;
+  const allowed = options.replicas;
   const accepted: LedgerEvent[] = [];
   const ranges: LedgerWithheldRange[] = [];
   const removed = new Map<string, LedgerEvent>();
   const gaps: LedgerGap[] = [];
   const divergences: LedgerDivergence[] = [];
   const rejected = [...unreadable];
+  const seen = new Set<string>();
   let duplicates = 0;
   let skewed = 0;
 
@@ -225,7 +226,7 @@ async function applyItems(
     const start = heads[replica]?.seq ?? 0;
     const blocked = Math.min(...unreadable.filter((item) => item.replica === replica).map((item) => item.seq));
     let next = start + 1;
-    let previous = heads[replica]?.hash;
+    let link = heads[replica]?.link;
     for (const item of items) {
       if (item.first >= blocked) break;
       if (item.first > next) {
@@ -235,45 +236,57 @@ async function applyItems(
       if ("range" in item) {
         const { range } = item;
         const overlap = Math.min(range.last, start);
+        const before = range.first === next ? (link ?? "") : ((await store.linkAt(replica, range.first - 1)) ?? "");
+        if (before !== range.from) {
+          divergences.push({ replica, seq: range.first - 1 });
+          break;
+        }
         if (overlap >= range.first) {
-          if ((await store.hashAt(replica, overlap)) !== rangeHash(range, overlap)) {
+          if ((await store.linkAt(replica, overlap)) !== rangeLink(range, overlap)) {
             divergences.push({ replica, seq: overlap });
             break;
           }
-          if (range.reason === "erased") {
+          // A client that may not erase cannot do it by saying its own copy is gone, either.
+          if (range.reason === "erased" && options.erasures !== false) {
             for (const event of await store.events(replica, range.first - 1, overlap - range.first + 1)) {
-              if (event.seq <= overlap) removed.set(eventId(event), event);
+              if (event.seq <= overlap) removed.set(event.id, event);
             }
           }
         }
         if (range.last < next) continue;
         ranges.push(sliceRange(range, next, range.last));
-        previous = rangeHash(range, range.last);
+        link = rangeLink(range, range.last);
         next = range.last + 1;
         continue;
       }
       const { event } = item;
       if (event.seq < next) {
-        if ((await store.hashAt(replica, event.seq)) !== shortHash(event.hash)) {
+        if ((await store.linkAt(replica, event.seq)) !== linkAfter(event.prev, event.hash)) {
           divergences.push({ replica, seq: event.seq });
           break;
         }
         duplicates += 1;
         continue;
       }
-      if (event.prev !== previous) {
+      if (event.prev !== link) {
         divergences.push({ replica, seq: next - 1 });
         break;
       }
+      link = linkAfter(link, event.hash);
+      next += 1;
+      if (seen.has(event.id) || (await store.event(event.id))) {
+        // The same event under another place. Keep the account of this one, and the content where it is.
+        ranges.push(placeOf(event));
+        continue;
+      }
+      seen.add(event.id);
       if (!ledger.observe(event)) skewed += 1;
       accepted.push(event);
-      previous = shortHash(event.hash);
-      next += 1;
     }
   }
 
-  const erased = await erasedEvents(ledger, accepted, ranges, removed);
-  const kept = accepted.filter((event) => !erased.has(eventId(event)));
+  const erased = await erasedEvents(ledger, accepted, options.erasures === false ? [] : ranges, removed);
+  const kept = accepted.filter((event) => !erased.has(event.id));
   for (const [id, event] of erased) if (!accepted.includes(event)) removed.set(id, event);
   const withhold = [...ranges, ...withholdEvents([...erased.values(), ...removed.values()], "erased")];
   if (kept.length + withhold.length > 0) {
@@ -318,27 +331,20 @@ async function erasedEvents(
     filter = new ErasureFilter();
     for (const event of await store.about("erasure")) if (event.body.kind === "erasure") filter.add(event.body.erasure);
     for (const erasure of erasures) filter.add(erasure);
-    for (const event of await ledger.collect(filter)) erased.set(eventId(event), event);
+    for (const event of await ledger.collect(filter)) erased.set(event.id, event);
   }
-  const known = new Map<string, readonly LedgerWithheldRange[]>();
-  const wasErased = async (id: string): Promise<boolean> => {
-    const parsed = parseEventId(id);
-    if (!parsed) return false;
-    if (!known.has(parsed.replica)) known.set(parsed.replica, [...(await store.withheld(parsed.replica)), ...ranges]);
-    return withheldAt(known.get(parsed.replica) ?? [], parsed.replica, parsed.seq)?.reason === "erased";
-  };
+  const lineage = accepted.flatMap((event) => [event.id, ...eventParents(event.body)]);
+  const arrived = ranges.flatMap((range) => range.ids ?? []);
+  const gone = new Set([...(await store.erased(lineage)), ...arrived]);
   for (const event of accepted) {
-    let gone = filter.matches(event);
-    for (const parent of gone ? [] : eventParents(event.body)) gone ||= await wasErased(parent);
-    if (gone) erased.set(eventId(event), event);
+    if (filter.matches(event) || [event.id, ...eventParents(event.body)].some((id) => gone.has(id))) erased.set(event.id, event);
   }
-  const roots = [
-    ...erased.keys(),
-    ...removed.keys(),
-    ...ranges.flatMap((range) =>
-      range.reason === "erased" ? Array.from({ length: range.last - range.first + 1 }, (_, index) => `${range.replica}:${range.first + index}`) : [],
-    ),
-  ];
+  // An event the sender erased may be here under another place.
+  for (const id of arrived) {
+    const event = await store.event(id);
+    if (event) erased.set(id, event);
+  }
+  const roots = [...erased.keys(), ...removed.keys(), ...arrived];
   for (const [id, event] of await erasedDescendants(store, roots, accepted)) erased.set(id, event);
   return erased;
 }
@@ -407,8 +413,8 @@ export function parseHeads(value: unknown): LedgerHeads {
     typeof value === "object" &&
     !Array.isArray(value) &&
     Object.entries(value).every(([replica, head]) => {
-      const { seq, hash } = (head ?? {}) as Partial<LedgerHead>;
-      return /^rep_[0-9a-z]{26}$/.test(replica) && Number.isSafeInteger(seq) && (seq as number) >= 0 && typeof hash === "string" && hash.length <= 64;
+      const { seq, link } = (head ?? {}) as Partial<LedgerHead>;
+      return /^rep_[0-9a-z]{26}$/.test(replica) && Number.isSafeInteger(seq) && (seq as number) >= 0 && typeof link === "string" && link.length <= 64;
     });
   if (!valid) throw new LedgerError("invalid-argument", "Invalid Ledger heads");
   return value as LedgerHeads;

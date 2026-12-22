@@ -1,8 +1,8 @@
 import { stat } from "node:fs/promises";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
-import { eventBlobs, mergeRanges } from "../../src/embedded/store.js";
-import { shortHashLength } from "../../src/embedded/model.js";
+import { eventBlobs, mergeRanges, rangeLink, sliceRange } from "../../src/embedded/store.js";
+import { shortHashLength, type LedgerWithheldRange } from "../../src/embedded/model.js";
 import { eachEvent } from "../../src/embedded/indexing.js";
 import { maintainLedger } from "../../src/embedded/retention.js";
 import {
@@ -144,8 +144,8 @@ describe.each(storeKinds)("embedded Ledger on the %s store", (kind) => {
     expect((await ledger.activity()).items.map((item) => item.activity.type)).toEqual(["gap"]);
     expect((await ledger.records()).items).toHaveLength(1);
     // Later events continue the numbering after everything that was removed.
-    const [next] = await ledger.append([{ activity: edit(["src/after.ts"]) }]);
-    expect(next).toBe(`${ledger.replica}:10`);
+    await ledger.append([{ activity: edit(["src/after.ts"]) }]);
+    expect((await ledger.status()).vector).toEqual({ [ledger.replica]: 10 });
   });
 
   it("leaves nothing behind when a commit is refused", async () => {
@@ -247,10 +247,16 @@ describe("the file store", () => {
 
 describe("withheld ranges", () => {
   const replica = "rep_00000000000000000000000000";
-  const hash = (seq: number): string => String(seq).padStart(shortHashLength, "0");
-  const range = (first: number, last: number, reason: "erased" | "expired") => ({
-    replica, first, last, reason, hashes: Array.from({ length: last - first + 1 }, (_, index) => hash(first + index)).join(""),
-  });
+  const id = (seq: number): string => `evt_${String(seq).padStart(26, "0")}`;
+  const whole: LedgerWithheldRange = {
+    replica, first: 1, last: 2_500, reason: "erased", from: "",
+    hashes: Array.from({ length: 2_500 }, (_, index) => String(index + 1).padStart(shortHashLength, "0")).join(""),
+    ids: Array.from({ length: 2_500 }, (_, index) => id(index + 1)),
+  };
+  const range = (first: number, last: number, reason: "erased" | "expired"): LedgerWithheldRange => {
+    const { ids, ...rest } = sliceRange(whole, first, last);
+    return { ...rest, reason, ...(reason === "erased" ? { ids } : {}) };
+  };
 
   it("never overlap, and an erasure wins", () => {
     expect(mergeRanges([range(1, 20, "expired"), range(5, 10, "erased"), range(7, 8, "erased"), range(21, 21, "expired")])).toEqual([
@@ -261,8 +267,8 @@ describe("withheld ranges", () => {
   });
 
   it("split into bounded rows that keep every event's hash", () => {
-    const rows = mergeRanges(Array.from({ length: 2_500 }, (_, index) => range(index + 1, index + 1, "expired")));
-    expect(rows.map((row) => [row.first, row.last])).toEqual([[1, 1_000], [1_001, 2_000], [2_001, 2_500]]);
-    expect(rows.map((row) => row.hashes).join("")).toBe(range(1, 2_500, "expired").hashes);
+    const rows = mergeRanges(Array.from({ length: 2_500 }, (_, index) => range(index + 1, index + 1, "erased")));
+    expect(rows).toEqual([range(1, 1_000, "erased"), range(1_001, 2_000, "erased"), range(2_001, 2_500, "erased")]);
+    expect(rangeLink(rows[2]!, 2_500)).toBe(rangeLink(whole, 2_500));
   });
 });

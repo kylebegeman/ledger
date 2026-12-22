@@ -173,6 +173,17 @@ describe("consolidation", () => {
     expect(open?.fields.files).toContain("src/b.ts");
   });
 
+  it("gives a commit the edits of its own second, since Git drops the rest of the time", async () => {
+    const ledger = await openTestLedger();
+    const recorder = new LedgerRecorder(ledger, { origin: { ...agent, branch: "main" } });
+    await recorder.edit({ files: modified("src/a.ts"), at: "2026-12-01T10:00:05.300Z" });
+    await recorder.command({ text: "npm test", exitCode: 0, at: "2026-12-01T10:00:05.700Z" });
+    await recorder.commits([{ sha: "5".repeat(40), subject: "Change a", files: modified("src/a.ts"), at: "2026-12-01T10:00:05+00:00" }]);
+    expect(await consolidateSession(ledger, { session: "session-1" })).toMatchObject([
+      { fields: { title: "Change a", outcome: "landed", verification: [{ outcome: "passed" }] }, truth: { status: "confirmed" } },
+    ]);
+  });
+
   it("does not count a check that ran before the last edit", async () => {
     const time = new TestTime();
     const ledger = await openTestLedger({ now: time.now });
@@ -276,6 +287,22 @@ describe("catching up from Git", { timeout: 30_000 }, () => {
     await checkpointCapture(ledger, { root, checkout: "other" });
     expect(await resumeCapture(ledger, target)).toMatchObject({ commits: 1, gap: "history-rewritten" });
     expect((await ledger.activity({ types: ["gap"] })).items.map((item) => item.activity.gap?.reason)).toEqual(["history-rewritten", "recorder-offline"]);
+  });
+
+  it("goes on after Git removed the last commit it saw", async () => {
+    const { root, git, write } = await repository();
+    await write("src/a.ts", "one\n");
+    git("add", "."); git("commit", "-qm", "First");
+    const ledger = await openTestLedger();
+    const target = { root, checkout: "main", origin: human };
+    await resumeCapture(ledger, target);
+    git("commit", "-q", "--amend", "-m", "Amended");
+    git("reflog", "expire", "--expire=now", "--all"); git("gc", "-q", "--prune=now");
+    expect(await resumeCapture(ledger, target)).toEqual({ commits: 0, gap: "history-rewritten" });
+    expect((await ledger.activity({ types: ["gap"] })).items[0]?.activity.summary).toContain("no longer in Git");
+    await write("src/b.ts", "two\n");
+    git("add", "."); git("commit", "-qm", "Second");
+    expect(await resumeCapture(ledger, target)).toEqual({ commits: 1 });
   });
 
   it("follows the branch, tells commits apart, and caps an import", async () => {

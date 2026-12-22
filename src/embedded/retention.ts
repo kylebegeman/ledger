@@ -1,5 +1,5 @@
 import { clockAt, compareText } from "./identity.js";
-import { yieldToHost } from "./indexing.js";
+import { eachEventOf, yieldToHost } from "./indexing.js";
 import type { Ledger } from "./ledger.js";
 import type { LedgerEvent, LedgerVector } from "./model.js";
 import { isUnderstood } from "./schema.js";
@@ -74,7 +74,7 @@ export async function maintainLedger(ledger: Ledger, options: MaintainOptions): 
         ({ bytes } = await store.stats());
       }
     }
-    if (droppedDetail + expiredActivity > 0) await store.compact();
+    if (droppedDetail + expiredActivity > 0) await ledger.compact();
     const bytesAfter = (await store.stats()).bytes;
     return {
       expiredActivity,
@@ -86,15 +86,17 @@ export async function maintainLedger(ledger: Ledger, options: MaintainOptions): 
   });
 }
 
-/** Clock of the first event the host does not have. */
+/** Earliest clock of the events the host does not have. */
 async function unsentFrom(ledger: Ledger, acknowledged: LedgerVector | undefined): Promise<string | undefined> {
   if (!acknowledged) return undefined;
-  const clocks: string[] = [];
+  let first: string | undefined;
   for (const replica of Object.keys(await ledger.store.heads())) {
-    const [event] = await ledger.store.events(replica, acknowledged[replica] ?? 0, 1);
-    if (event) clocks.push(event.clock);
+    // Clocks can go back within a log, once a computer's wrong clock was corrected.
+    await eachEventOf(ledger.store, replica, acknowledged[replica] ?? 0, async (events) => {
+      for (const { clock } of events) if (first === undefined || clock < first) first = clock;
+    });
   }
-  return clocks.sort(compareText)[0];
+  return first;
 }
 
 /** Remove the oldest activity before a clock. Gaps stay, because they explain what is missing. */
@@ -114,7 +116,6 @@ async function expireActivity(ledger: Ledger, before: string, acknowledged: Ledg
         candidates.push(event);
         found += 1;
       }
-      if (tail.clock >= before) break;
       after = tail.seq;
     }
   }

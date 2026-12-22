@@ -87,7 +87,9 @@ and the rejected alternatives.
 - Anchor: `openLedger`, `LedgerStore`, `foldRecord`, `resolveTruths`, `applyPage`
 - On conflict: Views must stay functions of the event set. Anything that
   depends on arrival order makes replicas disagree. Every change runs inside
-  `transact` and must start from what the store holds.
+  `transact` and must start from what the store holds. An event's id, content,
+  and content hash never change; only its place in a log does. Refer to events
+  by id, never by place.
 
 ### Path patterns
 
@@ -127,6 +129,9 @@ embed Ledger with no new dependency.
   and conflicts, whatever order the events arrived in.
 - An event is accepted only when every earlier event of its replica is
   accounted for and it follows the same history.
+- When copies of a replica part, the client's events move to a log whose id
+  follows from where they part, so every holder builds the same log. The move
+  is one commit, and the host's log never changes.
 - Sync reports `complete` only when nothing was left out.
 - Nothing from a page is stored while two copies of a replica disagree.
 - A replica never writes while its own later events are still arriving.
@@ -149,12 +154,19 @@ embed Ledger with no new dependency.
 
 ## Notes
 
-An independent review of the first version reproduced 21 defects, among them
-unnoticed clones, content left behind after erasure, and pages that could stall
-a host. Each has a test in `test/embedded/durability.test.ts`. The randomized
-convergence test had also passed without ever creating a record; the version
-here checks that it reached conflicts, erasures, clones, and every truth status.
-6,000 seeds of the same simulation ran without a difference.
+Two independent reviews reproduced 21 and then 12 defects, among them unnoticed
+clones, content left behind after erasure, and pages that could stall a host.
+Most of the second set had one cause: events were named by their place in a log,
+so moving them meant rewriting every reference to them. Events now have
+permanent ids, and a move changes places alone. Each defect has a test in
+`test/embedded/durability.test.ts` or `capture.test.ts`.
+
+The randomized convergence test had passed at first without ever creating a
+record, and later without ever expiring one. The version here restores hosts
+from backups, clones computers, crashes them between commits, and checks that
+each of those happened and that nothing any computer held was lost. A longer
+search found one more defect, a moved log that could drop content it alone held.
+After the fix, 6,000 seeds ran without a difference.
 
 On an M-series Mac with 60,000 edits and 3,000 receipts in a 148 MB SQLite
 file, recording a turn took 1 ms, a briefing 36 ms, a search 3 to 6 ms, and a

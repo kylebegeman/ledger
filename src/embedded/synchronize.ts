@@ -1,4 +1,7 @@
-import { gunzipSync, gzipSync } from "node:zlib";
+import { createHash } from "node:crypto";
+import { Readable } from "node:stream";
+import { StringDecoder } from "node:string_decoder";
+import { createGunzip, gzipSync } from "node:zlib";
 import { LedgerError } from "../machine.js";
 import {
   applyPage,
@@ -10,10 +13,11 @@ import {
   type LedgerRejection,
   type LedgerSyncPage,
 } from "./exchange.js";
-import { canonicalJson, sha256 } from "./identity.js";
+import { canonicalJson, linkAfter } from "./identity.js";
+import { yieldToHost } from "./indexing.js";
 import type { Ledger } from "./ledger.js";
-import { shortHash, type LedgerHead, type LedgerHeads, type LedgerVector } from "./model.js";
-import { rangeHash } from "./store.js";
+import type { LedgerHead, LedgerHeads, LedgerVector } from "./model.js";
+import { rangeLink } from "./store.js";
 
 /**
  * How a client reaches its host. The host application owns storage, sign-in,
@@ -21,9 +25,9 @@ import { rangeHash } from "./store.js";
  */
 export interface LedgerSyncTransport {
   pull(request: LedgerPullRequest): Promise<LedgerSyncPage>;
-  push(request: LedgerPushRequest): Promise<LedgerApplyResult>;
-  /** Short hashes of one replica's events, to find where two copies part. */
-  hashes(request: LedgerHashesRequest): Promise<readonly (string | null)[]>;
+  push(page: LedgerSyncPage): Promise<LedgerApplyResult>;
+  /** Links of places in one replica's log, to find where two copies part. */
+  links(request: LedgerLinksRequest): Promise<readonly (string | null)[]>;
 }
 
 export interface LedgerPullRequest {
@@ -34,19 +38,7 @@ export interface LedgerPullRequest {
   readonly maxBytes?: number;
 }
 
-export interface LedgerPushRequest {
-  readonly page: LedgerSyncPage;
-  /** Tells a host restored from a backup where its own log stopped matching what it sent before. */
-  readonly split?: LedgerSplit;
-}
-
-export interface LedgerSplit {
-  readonly replica: string;
-  /** The last event both copies share. */
-  readonly after: LedgerHead;
-}
-
-export interface LedgerHashesRequest {
+export interface LedgerLinksRequest {
   readonly ledger: string;
   readonly replica: string;
   readonly seqs: readonly number[];
@@ -61,10 +53,8 @@ export interface LedgerSyncReport {
   readonly rejected: readonly LedgerRejection[];
   /** Replicas whose copies differ and could not be reconciled. */
   readonly divergences: readonly LedgerDivergence[];
-  /** Histories this replica had to continue under a new id, because another copy used the same numbers. */
-  readonly renumbered: readonly { readonly replica: string; readonly events: number }[];
-  /** Copies of other replicas' events that were replaced with the host's. */
-  readonly replaced: readonly { readonly replica: string; readonly events: number }[];
+  /** Events that moved to another log, because the host holds different ones in their place. */
+  readonly moved: readonly { readonly replica: string; readonly events: number }[];
   /** What the host holds of each replica. Retention uses it to keep unsent history. */
   readonly acknowledged: LedgerVector;
 }
@@ -75,15 +65,15 @@ export interface SyncOptions {
   readonly maxBytes?: number;
 }
 
-const maxRepairs = 20;
+const maxRepairs = 50;
 const maxProbes = 64;
 
 /**
- * Bring this replica and its host level. Each side's position names the hash it
+ * Bring this replica and its host level. Each side's position names the link it
  * ends on, so copies that differ are found before anything is counted as sent.
  * It pulls before it pushes, so a replica restored from a backup gets its own
- * later events back instead of reusing their numbers. One replica that cannot
- * make progress does not hold up the others, and interrupting it is safe.
+ * later events back instead of writing over their places. One replica that
+ * cannot make progress does not hold up the others, and interrupting it is safe.
  */
 export async function syncLedger(ledger: Ledger, transport: LedgerSyncTransport, options: SyncOptions = {}): Promise<LedgerSyncReport> {
   const session = new SyncSession(ledger, transport, options);
@@ -98,12 +88,10 @@ class SyncSession {
   private readonly gaps: LedgerGap[] = [];
   private readonly rejected: LedgerRejection[] = [];
   private readonly divergences: LedgerDivergence[] = [];
-  private readonly renumbered: { replica: string; events: number }[] = [];
-  private readonly replaced: { replica: string; events: number }[] = [];
+  private readonly moved: { replica: string; events: number }[] = [];
   /** Replicas that stopped, and are left out of the rest of this sync. */
   private readonly blocked = new Set<string>();
   private hostHeads: LedgerHeads = {};
-  private hostOwned: readonly string[] = [];
 
   constructor(
     private readonly ledger: Ledger,
@@ -117,9 +105,12 @@ class SyncSession {
       if (differing.length === 0) differing.push(...(await this.push()));
       if (differing.length === 0) break;
       for (const divergence of new Map(differing.map((item) => [item.replica, item])).values()) {
-        if (repairs < maxRepairs && (await this.repair(divergence))) continue;
-        this.divergences.push(divergence);
-        this.blocked.add(divergence.replica);
+        if (repairs < maxRepairs) {
+          await this.repair(divergence);
+        } else {
+          this.divergences.push(divergence);
+          this.blocked.add(divergence.replica);
+        }
       }
     }
     const problems = this.gaps.length + this.rejected.length + this.divergences.length;
@@ -130,8 +121,7 @@ class SyncSession {
       gaps: this.gaps,
       rejected: this.rejected,
       divergences: this.divergences,
-      renumbered: this.renumbered,
-      replaced: this.replaced,
+      moved: this.moved,
       acknowledged: Object.fromEntries(
         Object.entries(this.hostHeads).flatMap(([replica, head]) =>
           this.divergences.some((item) => item.replica === replica) ? [] : [[replica, head.seq]],
@@ -149,9 +139,7 @@ class SyncSession {
       const since = await ledger.store.heads();
       const page = await transport.pull({ ledger: ledger.id, since, exclude: [...skipped], maxEvents, maxBytes });
       this.hostHeads = parseHeads(page.heads);
-      this.hostOwned = Array.isArray(page.owned) ? page.owned : [];
-      // Until copies agree, one event id means different events on each side. Another computer's
-      // revision could then seem to follow the wrong parent, so nothing is stored before that is settled.
+      // Settle which log each event is in before storing more, so no copy counts as sent when it is not.
       const parted = [...page.divergences, ...(await this.compareHeads())].filter((item) => !skipped.has(item.replica));
       if (parted.length > 0) return parted;
       const result = await applyPage(ledger, page);
@@ -159,7 +147,8 @@ class SyncSession {
       if (result.divergences.length > 0) return [...result.divergences];
       const stopped = this.stopped(result, skipped);
       if (!page.more) return [];
-      if (result.applied + result.withheld + stopped === 0) {
+      // Another sync of this Ledger may have stored the page first. That is progress too.
+      if (stopped === 0 && position(result.heads) <= position(since)) {
         throw new LedgerError("sync-incompatible", "The host keeps sending pages that change nothing");
       }
     }
@@ -171,7 +160,7 @@ class SyncSession {
     for (const [replica, head] of Object.entries(await this.ledger.store.heads())) {
       const host = this.hostHeads[replica];
       if (!host || host.seq === 0 || host.seq > head.seq || this.blocked.has(replica)) continue;
-      if ((await this.ledger.store.hashAt(replica, host.seq)) !== host.hash) differing.push({ replica, seq: host.seq });
+      if ((await this.ledger.store.linkAt(replica, host.seq)) !== host.link) differing.push({ replica, seq: host.seq });
     }
     return differing;
   }
@@ -187,7 +176,7 @@ class SyncSession {
       if (parted.length > 0) return parted;
       if (page.events.length + page.withheld.length === 0) return [];
       const before = position(this.hostHeads);
-      const result = await transport.push({ page });
+      const result = await transport.push(page);
       this.hostHeads = parseHeads(result.heads);
       this.pushed += result.applied;
       if (result.divergences.length > 0) return [...result.divergences];
@@ -212,48 +201,39 @@ class SyncSession {
   }
 
   /**
-   * Reconcile two copies of one replica that hold different events under the
-   * same numbers: a cloned disk, or a restored backup. Whoever writes that
-   * replica keeps its events under a new id, and everyone else takes the
-   * host's copy, so no event that only one side holds is lost.
+   * Two copies of one replica hold different events in the same places, after a
+   * disk was cloned or a backup restored on either side. The host's copy keeps
+   * the places. The events here move to a log of their own and are sent as well,
+   * so both survive whoever wrote them.
    */
-  private async repair({ replica, seq }: LedgerDivergence): Promise<boolean> {
-    const { ledger, transport } = this;
+  private async repair({ replica, seq }: LedgerDivergence): Promise<void> {
     const after = await this.lastShared(replica, seq);
-    const unchanged = async (): Promise<boolean> => after.seq === 0 || (await ledger.store.hashAt(replica, after.seq)) === after.hash;
-    if (ledger.ownedReplicas.includes(replica)) {
-      const events = await ledger.transact(async () => ((await unchanged()) ? ledger.renumber(replica, after.seq + 1) : undefined));
-      if (events !== undefined) this.renumbered.push({ replica, events });
-      return true;
-    }
-    if (this.hostOwned.includes(replica)) {
-      const page = await readPage(ledger, { since: await ledger.store.heads() });
-      const result = await transport.push({ page: { ...page, divergences: [] }, split: { replica, after } });
-      return result.rejected.length === 0;
-    }
-    const events = await ledger.transact(async () => ((await unchanged()) ? ledger.forget(replica, after.seq + 1) : undefined));
-    if (events !== undefined) this.replaced.push({ replica, events });
-    return true;
+    const events = await this.ledger.transact(async () => {
+      // Another process may have moved it already. The next round looks again.
+      const same = after.seq === 0 || (await this.ledger.store.linkAt(replica, after.seq)) === after.link;
+      return same ? this.ledger.moveBranch(replica, after.seq) : 0;
+    });
+    if (events > 0) this.moved.push({ replica, events });
   }
 
-  /** The last event two copies share, before one known to differ. Anything unclear counts as different. */
+  /** The last place two copies share, before one known to differ. Anything unclear counts as different. */
   private async lastShared(replica: string, differs: number): Promise<LedgerHead> {
-    let low: LedgerHead = { seq: 0, hash: "" };
-    let high = differs;
+    let low: LedgerHead = { seq: 0, link: "" };
+    let high = Math.max(1, differs);
     while (high - low.seq > 1) {
       this.options.signal?.throwIfAborted();
       const step = Math.max(1, Math.ceil((high - low.seq) / maxProbes));
       const seqs: number[] = [];
       for (let seq = low.seq + step; seq < high; seq += step) seqs.push(seq);
-      const theirs = await this.transport.hashes({ ledger: this.ledger.id, replica, seqs });
+      const theirs = await this.transport.links({ ledger: this.ledger.id, replica, seqs });
       let next = low;
       for (const [index, seq] of seqs.entries()) {
-        const own = await this.ledger.store.hashAt(replica, seq);
+        const own = await this.ledger.store.linkAt(replica, seq);
         if (own === undefined || theirs[index] !== own) {
           high = seq;
           break;
         }
-        next = { seq, hash: own };
+        next = { seq, link: own };
       }
       low = next;
     }
@@ -278,8 +258,8 @@ export interface LedgerSyncClient {
 
 export interface LedgerSyncHost {
   pull(request: LedgerPullRequest): Promise<LedgerSyncPage>;
-  push(request: LedgerPushRequest, client: LedgerSyncClient): Promise<LedgerApplyResult>;
-  hashes(request: LedgerHashesRequest): Promise<readonly (string | null)[]>;
+  push(page: LedgerSyncPage, client: LedgerSyncClient): Promise<LedgerApplyResult>;
+  links(request: LedgerLinksRequest): Promise<readonly (string | null)[]>;
 }
 
 /** The host side of `LedgerSyncTransport`, for an application that serves a Ledger to its clients. */
@@ -292,38 +272,23 @@ export function createSyncHost(ledger: Ledger): LedgerSyncHost {
       check(request.ledger);
       return readPage(ledger, { ...request, since: parseHeads(request.since) });
     },
-    async push({ page, split }, client) {
+    async push(page, client) {
       check(page?.ledger);
-      const refused = split && !(client.replicas === "any" || client.replicas.includes(split.replica));
-      if (split && !refused) await acceptSplit(ledger, split);
       const result = await applyPage(ledger, page, {
         erasures: client.erasures === true,
         ...(client.replicas === "any" ? {} : { replicas: client.replicas }),
       });
       await ledger.numberArrivals();
-      if (!split || !refused) return result;
-      return { ...result, rejected: [...result.rejected, { replica: split.replica, seq: split.after.seq, reason: "This client may not write for that replica" }] };
+      return result;
     },
-    async hashes(request) {
+    async links(request) {
       check(request.ledger);
-      if (!Array.isArray(request.seqs) || request.seqs.length > maxProbes * 2) throw new LedgerError("invalid-argument", "Too many sequence numbers");
-      return Promise.all(request.seqs.map(async (seq) => (await ledger.store.hashAt(String(request.replica), Number(seq))) ?? null));
+      if (!Array.isArray(request.seqs) || request.seqs.length > maxProbes * 2) throw new LedgerError("invalid-argument", "Too many places");
+      const links: (string | null)[] = [];
+      for (const seq of request.seqs) links.push((await ledger.store.linkAt(String(request.replica), Number(seq))) ?? null);
+      return links;
     },
   };
-}
-
-/**
- * This host was restored from a backup and wrote on. Keep what it wrote since
- * under a new id, so its clients can give back what the backup had lost.
- */
-async function acceptSplit(ledger: Ledger, split: LedgerSplit): Promise<void> {
-  await ledger.transact(async () => {
-    const { replica, after } = split;
-    const head = (await ledger.store.heads())[replica];
-    if (!head || !ledger.ownedReplicas.includes(replica) || !Number.isSafeInteger(after?.seq) || after.seq < 0 || after.seq >= head.seq) return;
-    if (after.seq > 0 && (await ledger.store.hashAt(replica, after.seq)) !== shortHash(String(after.hash))) return;
-    await ledger.renumber(replica, after.seq + 1);
-  });
 }
 
 /** A transport to a Ledger in the same process, for tools that sync two local stores. */
@@ -331,8 +296,8 @@ export function localTransport(host: Ledger): LedgerSyncTransport {
   const server = createSyncHost(host);
   return {
     pull: (request) => server.pull(request),
-    push: (request) => server.push(request, { replicas: "any", erasures: true }),
-    hashes: (request) => server.hashes(request),
+    push: (page) => server.push(page, { replicas: "any", erasures: true }),
+    links: (request) => server.links(request),
   };
 }
 
@@ -347,13 +312,11 @@ export async function joinLedger(target: Ledger, source: Ledger): Promise<number
     if (problem) throw new LedgerError("history-diverged", `The two histories hold different events for ${problem.replica}`);
     if (!page.more) break;
   }
-  await target.own(source.ownedReplicas);
   await target.numberArrivals();
   return applied;
 }
 
 const bundleFormat = "ledger-bundle";
-const maxBundleBytes = 1024 * 1024 * 1024;
 
 export interface LedgerBundleSummary {
   readonly ledger: string;
@@ -361,57 +324,107 @@ export interface LedgerBundleSummary {
   readonly events: number;
 }
 
-/** A complete, self-checking copy of a history as compressed JSON lines. */
+/**
+ * A complete, self-checking copy of a history as compressed JSON lines. Each
+ * line is compressed on its own, so a long history never has to be one string.
+ */
 export async function exportBundle(ledger: Ledger, options: { readonly since?: LedgerHeads } = {}): Promise<Uint8Array> {
-  const lines = [canonicalJson({ format: bundleFormat, version: 1, ledger: ledger.id })];
+  const digest = createHash("sha256");
+  const parts: Uint8Array[] = [];
+  const write = (value: unknown): void => {
+    const line = `${canonicalJson(value)}\n`;
+    digest.update(line);
+    parts.push(gzipSync(line));
+  };
+  write({ format: bundleFormat, version: 1, ledger: ledger.id });
   const since: Record<string, LedgerHead> = { ...options.since };
+  let pages = 0;
   for (;;) {
     const page = await readPage(ledger, { since });
     if (page.events.length === 0 && page.withheld.length === 0) break;
-    lines.push(canonicalJson(page));
-    const reached = (replica: string, seq: number, hash: string): void => {
-      if (seq > (since[replica]?.seq ?? 0)) since[replica] = { seq, hash };
+    write(page);
+    pages += 1;
+    const reached = (replica: string, seq: number, link: string): void => {
+      if (seq > (since[replica]?.seq ?? 0)) since[replica] = { seq, link };
     };
-    for (const event of page.events) reached(event.replica, event.seq, shortHash(event.hash));
-    for (const range of page.withheld) reached(range.replica, range.last, rangeHash(range, range.last));
+    for (const event of page.events) reached(event.replica, event.seq, linkAfter(event.prev, event.hash));
+    for (const range of page.withheld) reached(range.replica, range.last, rangeLink(range, range.last));
     if (!page.more) break;
+    await yieldToHost();
   }
-  const content = `${lines.join("\n")}\n`;
-  return gzipSync(`${content}${canonicalJson({ pages: lines.length - 1, digest: sha256(content) })}\n`);
+  parts.push(gzipSync(`${canonicalJson({ pages, digest: digest.digest("hex") })}\n`));
+  return Buffer.concat(parts);
 }
 
 /** Read a bundle into a Ledger. The whole file is checked before anything is stored. */
 export async function importBundle(ledger: Ledger, bundle: Uint8Array, options: { readonly anyLedger?: boolean } = {}): Promise<LedgerBundleSummary> {
-  let text: string;
-  try {
-    text = gunzipSync(bundle, { maxOutputLength: maxBundleBytes }).toString("utf8");
-  } catch (error) {
-    throw new LedgerError("invalid-argument", "Not a Ledger bundle, or a damaged one", undefined, { cause: error });
-  }
-  const { header, pages } = parseBundle(text);
+  const { ledger: id, pages } = await checkBundle(bundle);
   let events = 0;
-  for (const page of pages) {
-    const result = await applyPage(ledger, page, options);
-    const problem = result.rejected[0]?.reason ?? (result.divergences[0] ? "it holds different events under the same numbers" : result.gaps[0] ? "it starts later than this Ledger ends" : undefined);
+  let line = 0;
+  for await (const text of bundleLines(bundle)) {
+    line += 1;
+    if (line === 1) continue;
+    if (line > pages + 1) break;
+    const result = await applyPage(ledger, JSON.parse(text) as LedgerSyncPage, options);
+    const problem =
+      result.rejected[0]?.reason ??
+      (result.divergences[0] ? "it holds different events in the same places" : result.gaps[0] ? "it starts later than this Ledger ends" : undefined);
     if (problem) throw new LedgerError("history-diverged", `Could not read the bundle: ${problem}`);
     events += result.applied;
   }
   await ledger.numberArrivals();
-  return { ledger: header.ledger, pages: pages.length, events };
+  return { ledger: id, pages, events };
 }
 
-function parseBundle(text: string): { readonly header: { readonly ledger: string }; readonly pages: readonly LedgerSyncPage[] } {
-  const lines = text.split("\n").filter(Boolean);
-  const invalid = (reason: string): LedgerError => new LedgerError("invalid-argument", `Not a readable Ledger bundle: ${reason}`);
+async function checkBundle(bundle: Uint8Array): Promise<{ readonly ledger: string; readonly pages: number }> {
+  const invalid = (reason: string, cause?: unknown): LedgerError =>
+    new LedgerError("invalid-argument", `Not a readable Ledger bundle: ${reason}`, undefined, cause === undefined ? undefined : { cause });
+  const digest = createHash("sha256");
+  let ledger: string | undefined;
+  let count = 0;
+  // The last line is the check itself, so each line is counted once the next one arrives.
+  let held: string | undefined;
   try {
-    const header = JSON.parse(lines[0] ?? "") as { format?: unknown; version?: unknown; ledger?: unknown };
-    if (header.format !== bundleFormat || header.version !== 1 || typeof header.ledger !== "string") throw invalid("unknown format");
-    const trailer = JSON.parse(lines.at(-1) ?? "") as { pages?: unknown; digest?: unknown };
-    const content = `${lines.slice(0, -1).join("\n")}\n`;
-    if (trailer.digest !== sha256(content) || trailer.pages !== lines.length - 2) throw invalid("it is incomplete or changed");
-    return { header: { ledger: header.ledger }, pages: lines.slice(1, -1).map((line) => JSON.parse(line) as LedgerSyncPage) };
+    for await (const text of bundleLines(bundle)) {
+      if (held !== undefined) {
+        digest.update(`${held}\n`);
+        count += 1;
+      } else {
+        const header = JSON.parse(text) as { format?: unknown; version?: unknown; ledger?: unknown };
+        if (header.format !== bundleFormat || header.version !== 1 || typeof header.ledger !== "string") throw invalid("unknown format");
+        ledger = header.ledger;
+      }
+      held = text;
+    }
+    const trailer = JSON.parse(held ?? "") as { pages?: unknown; digest?: unknown };
+    if (ledger === undefined || trailer.digest !== digest.digest("hex") || trailer.pages !== count - 1) throw invalid("it is incomplete or changed");
+    return { ledger, pages: count - 1 };
   } catch (error) {
     if (error instanceof LedgerError) throw error;
-    throw invalid("it is incomplete or changed");
+    throw invalid("it is incomplete or changed", error);
   }
+}
+
+/** Longest line a bundle may hold: one page with one large event. */
+const maxBundleLine = 64 * 1024 * 1024;
+
+async function* bundleLines(bundle: Uint8Array): AsyncGenerator<string> {
+  const chunk = 1024 * 1024;
+  const input = Readable.from(
+    (function* () {
+      for (let start = 0; start < bundle.length; start += chunk) yield bundle.subarray(start, start + chunk);
+    })(),
+  );
+  const decoder = new StringDecoder("utf8");
+  let rest = "";
+  // An error on either stream ends the loop with that error.
+  const output = input.pipe(createGunzip());
+  input.on("error", (error) => output.destroy(error));
+  for await (const data of output) {
+    const lines = (rest + decoder.write(data as Buffer)).split("\n");
+    rest = lines.pop() ?? "";
+    if (rest.length > maxBundleLine) throw new LedgerError("resource-limit-exceeded", "A line of this Ledger bundle is too long");
+    yield* lines;
+  }
+  if (rest + decoder.end()) throw new LedgerError("invalid-argument", "Not a readable Ledger bundle: it is incomplete or changed");
 }

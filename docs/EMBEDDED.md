@@ -141,7 +141,8 @@ Patches and output are stored once per distinct content and compressed.
 
 - Files such as `.env`, keys, and credentials are recorded by name, never by
   content. So are binaries, lockfiles, and generated output.
-- `exclude` patterns are not recorded at all.
+- `exclude` patterns are not recorded at all. A file renamed out of one appears
+  as a new file without its diff.
 - Commands that only read, such as `ls` and `git status`, are skipped.
 - Output is kept only for failed commands, and only the end of it.
 
@@ -155,14 +156,15 @@ it. Use `exclude` for files that must never be recorded.
 
 A recorder that was not running cannot know everything. `resumeCapture`
 compares a checkout with the state it saved last. Commits come back from Git.
-When uncommitted files changed or the branch was rewritten, it records a `gap`
-activity, and briefings mention it. Edits that were overwritten while nothing
+When uncommitted files changed, the branch was rewritten, or Git no longer has
+the last commit it saw, it records a `gap` activity, and briefings mention it. Edits that were overwritten while nothing
 was recording are gone, and Ledger says so instead of looking complete.
 
 ## Sync
 
 Each replica writes its own log, numbered from 1 without holes. A replica
 knows exactly what it is missing, and syncing is a matter of sending the rest.
+An event's id and content never change. Its place in a log can.
 
 ```ts
 import { createSyncHost, syncLedger } from "@kylebegeman/ledger/sync";
@@ -171,10 +173,10 @@ import { createSyncHost, syncLedger } from "@kylebegeman/ledger/sync";
 const host = createSyncHost(hostLedger);
 app.post("/pull", (request) => host.pull(request.body));
 app.post("/push", (request) => host.push(request.body, permissionsOf(request.user)));
-app.post("/hashes", (request) => host.hashes(request.body));
+app.post("/links", (request) => host.links(request.body));
 
 // On each computer:
-const report = await syncLedger(ledger, { pull, push, hashes });
+const report = await syncLedger(ledger, { pull, push, links });
 if (!report.complete) warn(report);
 ```
 
@@ -185,20 +187,23 @@ if (!report.complete) warn(report);
 - **Missing history is refused.** Events after a hole are not accepted, and the
   hole is reported in `gaps`. One replica that cannot continue does not hold up
   the others, and `complete` is false whenever something was left out.
-- **Altered events are refused.** Each carries its hash and the hash of the
-  event before it. Hashes catch damage and mix-ups. They do not prove who wrote
-  something, so the host has to know its clients.
+- **Altered events are refused.** Each carries a hash of its content and a link
+  to everything before it. Hashes catch damage and mix-ups. They do not prove
+  who wrote something, so the host has to know its clients.
 - **Copied replicas repair themselves.** When a disk is cloned or an old backup
-  restored, two copies can write different events under one number. The next
-  sync finds where they part and moves the later writer's events to a new
-  replica id. A host restored from a backup gets its lost history back from its
-  clients the same way.
+  restored, two copies can put different events in the same places. The next
+  sync finds where they part. The host's events keep the places, and the
+  client's move to a log of their own and are sent as well, whoever wrote them.
+  Every computer that holds the moved events gives that log the same id, so
+  none are sent twice. A host restored from a backup gets its lost history back
+  from its clients the same way. The report lists what moved in `moved`.
 - **Clocks may disagree.** Events are ordered by a hybrid logical clock. One
   from more than five minutes ahead is kept but cannot move other clocks.
 
 `push` takes what a client may do: the `replicas` it may write for, or `any`,
 and whether it may send `erasures`. Decide both from who signed in, not from
-the page. A client limited to its own replicas cannot pass on history it holds
+the page. A computer whose events moved also needs `any`, because they go to a
+new log. A client limited to its own replicas cannot pass on history it holds
 for another computer, such as a bundle restored from one that was lost. A
 refused erasure stops that client's later history too, so let a client erase
 only when the host accepts it.
@@ -228,8 +233,8 @@ erased conversation, the revisions written after it go too. Earlier ones stay.
 `activityPaths` erases recorded edits of matching files; receipts that list
 such a file keep its name, and `records` erases those.
 
-What remains is a place in the log and a short hash. Events are salted, so the
-hash cannot be used to guess the content. Stores rewrite their file to clear
+What remains is a place in the log, the event's id, and a short hash. Events
+are salted, so the hash cannot be used to guess the content. Stores rewrite their file to clear
 the text, and finish that on the next open if it was interrupted.
 
 Erasure cannot reach a bundle or export that was already made.

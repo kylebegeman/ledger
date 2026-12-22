@@ -3,17 +3,21 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach } from "vitest";
 import { openFileStore } from "../../src/embedded/fileStore.js";
+import { eachEventOf } from "../../src/embedded/indexing.js";
 import { openLedger, type Ledger, type OpenLedgerOptions } from "../../src/embedded/ledger.js";
 import { MemoryLedgerStore } from "../../src/embedded/memoryStore.js";
-import type { LedgerActivity, LedgerOrigin, LedgerReceiptFields } from "../../src/embedded/model.js";
+import type { LedgerActivity, LedgerEvent, LedgerOrigin, LedgerReceiptFields } from "../../src/embedded/model.js";
 import { openSqliteStore } from "../../src/embedded/sqliteStore.js";
-import type { LedgerStore } from "../../src/embedded/store.js";
+import { sliceRange, type LedgerStore } from "../../src/embedded/store.js";
 
 const cleanups: (() => Promise<void>)[] = [];
 
-afterEach(async () => {
+/** Close and remove everything opened so far. */
+export async function cleanUp(): Promise<void> {
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
-});
+}
+
+afterEach(cleanUp);
 
 export async function temporaryDirectory(): Promise<string> {
   const directory = await mkdtemp(path.join(tmpdir(), "ledger-embedded-"));
@@ -54,6 +58,39 @@ export async function openTestLedger(options: Partial<OpenLedgerOptions> = {}): 
   return ledger;
 }
 
+/** A second copy of a replica, as a cloned disk or a restored backup leaves it. */
+export async function copyOf(ledger: Ledger, options: { readonly upTo?: number; readonly now?: () => number; readonly store?: LedgerStore } = {}): Promise<Ledger> {
+  const { upTo = Infinity, store = new MemoryLedgerStore() } = options;
+  const events: LedgerEvent[] = [];
+  for (const replica of Object.keys(await ledger.store.heads())) {
+    await eachEventOf(ledger.store, replica, 0, async (page) => {
+      events.push(...page.filter((event) => event.seq <= upTo));
+    });
+  }
+  const withhold = (await ledger.store.withheld()).flatMap((range) => (range.first <= upTo ? [sliceRange(range, range.first, Math.min(range.last, upTo))] : []));
+  const blobs = await Promise.all((await ledger.store.blobs()).map(async ({ hash, clock }) => ({ hash, clock, data: (await ledger.store.blob(hash))! })));
+  const kept = Object.fromEntries(await Promise.all(["clock", "last-number:receipt", "last-number:knowledge"].map(async (key) => [key, (await ledger.store.meta(key)) ?? null])));
+  await store.commit({
+    generation: 0,
+    events,
+    withhold,
+    blobs,
+    meta: { ...kept, ledger: ledger.id, replica: ledger.replica, numbering: ledger.numbering ? "on" : "off" },
+  });
+  return openTestLedger({ store, ...(options.now ? { now: options.now } : {}) });
+}
+
+/** Mulberry32: small, seeded, and evenly spread. */
+export function random(seed: number): () => number {
+  let state = seed;
+  return () => {
+    state = (state + 0x6d2b79f5) | 0;
+    let value = Math.imul(state ^ (state >>> 15), 1 | state);
+    value = (value + Math.imul(value ^ (value >>> 7), 61 | value)) ^ value;
+    return ((value ^ (value >>> 14)) >>> 0) / 2 ** 32;
+  };
+}
+
 export const human: LedgerOrigin = { actor: { kind: "human", name: "Sam" }, computer: "studio" };
 export const agent: LedgerOrigin = {
   actor: { kind: "agent", name: "coder", provider: "claude", model: "opus" },
@@ -89,7 +126,7 @@ export function receipt(title: string, extra: Partial<LedgerReceiptFields> = {})
 }
 
 /** Everything a reader can see, without the parts that name this copy. */
-export async function visible(ledger: Ledger): Promise<unknown> {
+export async function visible(ledger: Ledger): Promise<Readonly<Record<string, unknown>>> {
   const records = await ledger.records({ limit: 500 });
   const activity = await ledger.activity({ limit: 500 });
   const { vector, conflicts, gaps, withheld } = await ledger.status();

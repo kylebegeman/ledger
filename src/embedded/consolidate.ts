@@ -114,7 +114,12 @@ async function sessionActivity(ledger: Ledger, session: string): Promise<readonl
     cursor = page.next;
   }
   // A host can report a turn's edits and commands after the fact, so go by when they happened.
-  return items.sort((left, right) => compareText(left.at, right.at) || compareText(left.clock, right.clock));
+  return items.sort((left, right) => compareText(happened(left), happened(right)) || compareText(left.clock, right.clock));
+}
+
+/** Git dates commits in whole seconds, so one comes after whatever else happened in its second. */
+function happened({ at, activity }: LedgerActivityRecord): string {
+  return activity.commit ? at.replace(/\.000Z$/, ".999Z") : at;
 }
 
 function workUnits(activity: readonly LedgerActivityRecord[], maxOpen: number): readonly WorkUnit[] {
@@ -144,7 +149,7 @@ function workUnits(activity: readonly LedgerActivityRecord[], maxOpen: number): 
 /** Whether only the name of this file was recorded, because of what it holds. */
 function isOmitted(path: string, edits: readonly LedgerActivityRecord[]): boolean {
   const file = edits.at(-1)?.activity.files?.find((item) => item.path === path);
-  return file?.omitted !== undefined && file.omitted !== "too-large";
+  return file?.omitted === "secret" || file?.omitted === "generated" || file?.omitted === "binary";
 }
 
 function openUnits(open: ReadonlyMap<string, readonly LedgerActivityRecord[]>, maxOpen: number): readonly WorkUnit[] {

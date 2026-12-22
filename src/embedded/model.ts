@@ -46,7 +46,7 @@ export interface LedgerFileChange {
   /** Hash of a stored patch. */
   readonly patch?: string;
   /** Why the content of this change was not kept. */
-  readonly omitted?: "secret" | "generated" | "binary" | "too-large";
+  readonly omitted?: "secret" | "excluded" | "generated" | "binary" | "too-large";
 }
 
 export type LedgerCommandOutcome = "passed" | "failed" | "unknown";
@@ -309,23 +309,31 @@ export type LedgerEventBody =
     }
   | { readonly kind: "erasure"; readonly erasure: LedgerErasure };
 
-/** One line of a replica's log. `replica` and `seq` identify it everywhere. */
+/**
+ * One event. What it says never changes: `id`, `clock`, `at`, `body`, and
+ * `salt`, which `hash` covers. Where it sits can: when two copies of a replica
+ * part ways, one branch moves to another log, and its events keep their ids.
+ */
 export interface LedgerEvent {
   readonly v: typeof ledgerEventVersion;
-  readonly replica: string;
-  /** Contiguous from 1 within a replica, so missing history is detectable. */
-  readonly seq: number;
+  /** Permanent, and how every other event refers to this one. */
+  readonly id: string;
   /** Hybrid logical clock. Sorts lexicographically and orders events across replicas. */
   readonly clock: string;
   /** When the thing happened, which can be earlier than when it was recorded. */
   readonly at: string;
   readonly body: LedgerEventBody;
-  /** Random, so nobody can guess erased content and check it against a hash. */
+  /** Random and never repeated elsewhere, so nobody can guess erased content and check it against a hash. */
   readonly salt: string;
-  /** Short hash of the previous event of this replica. Equal hashes mean equal histories up to there. */
-  readonly prev?: string;
-  /** SHA-256 of the canonical event without this field. */
+  /** SHA-256 of the fields above. */
   readonly hash: string;
+
+  /** The log this event is in, and its place there. */
+  readonly replica: string;
+  /** Contiguous from 1 within a replica, so missing history is detectable. */
+  readonly seq: number;
+  /** Link of the place before. Equal links mean equal logs up to there. */
+  readonly prev?: string;
 }
 
 /** Events a replica accounts for but no longer has the content of. */
@@ -333,12 +341,17 @@ export interface LedgerWithheldRange {
   readonly replica: string;
   readonly first: number;
   readonly last: number;
-  readonly reason: "erased" | "expired";
-  /** The short hash of each event in order, so copies can still be compared. */
+  /** `moved` means the same event is held in another log too, and its content is kept there. */
+  readonly reason: "erased" | "expired" | "moved";
+  /** Link of the place before `first`, or empty at the start of the log. */
+  readonly from: string;
+  /** The short hash of each event in order, so copies can still be compared and moved. */
   readonly hashes: string;
+  /** For erased events, their ids in order, so whatever was written from them is erased too. */
+  readonly ids?: readonly string[];
 }
 
-/** Length of a short hash, in hex characters. */
+/** Length of a short hash or link, in hex characters. */
 export const shortHashLength = 12;
 
 export function shortHash(hash: string): string {
@@ -348,8 +361,8 @@ export function shortHash(hash: string): string {
 /** Where a copy of a replica's log ends. */
 export interface LedgerHead {
   readonly seq: number;
-  /** Short hash of the event at `seq`. */
-  readonly hash: string;
+  /** Link of the place at `seq`. */
+  readonly link: string;
 }
 
 export type LedgerHeads = Readonly<Record<string, LedgerHead>>;
@@ -362,13 +375,8 @@ export interface LedgerBlob {
   readonly data: Uint8Array;
 }
 
-export function eventId(event: Pick<LedgerEvent, "replica" | "seq">): string {
-  return `${event.replica}:${event.seq}`;
-}
-
-export function parseEventId(id: string): { readonly replica: string; readonly seq: number } | undefined {
-  const match = /^(rep_[0-9a-z]{26}):([1-9]\d{0,15})$/.exec(id);
-  return match ? { replica: match[1] as string, seq: Number(match[2]) } : undefined;
+export function isEventId(id: string): boolean {
+  return /^evt_[0-9a-z]{26}$/.test(id);
 }
 
 export function isRecordId(id: string): boolean {

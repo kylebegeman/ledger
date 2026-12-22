@@ -892,14 +892,17 @@ YAML parser.
 
 - `model.ts` defines events and records, `schema.ts` checks events from other
   replicas, and `identity.ts` holds ids, canonical hashing, and the hybrid
-  logical clock.
+  logical clock. An event is content with a permanent id and hash, plus a place:
+  a log, a sequence number, and a link to the place before. Links cover short
+  hashes only, so a log can still be checked after content was erased.
 - `store.ts` is the storage contract. `memoryStore.ts`, `fileStore.ts`, and
   `sqliteStore.ts` implement it, and one test suite runs against all three.
 - `project.ts` folds a record's events into its current fields, conflicts, and
   truth status. `indexing.ts` computes the index rows a batch changes, and can
   rebuild the whole index. Both depend only on the set of events. A randomized
   test syncs several replicas in different orders and compares them, and
-  compares the incremental index with a rebuilt one.
+  compares the incremental index with a rebuilt one. `LEDGER_SEEDS=1000-2000`
+  makes it search longer.
 - `ledger.ts` is the engine: writes, queries, erasure, and one writer at a time.
 - `exchange.ts` reads and applies sync pages. `synchronize.ts` adds the client
   loop, the host, replica repair, and bundles.

@@ -2,7 +2,6 @@ import { LedgerError } from "../machine.js";
 import { coveragePatternMatches } from "../pathPatterns.js";
 import { compareText } from "./identity.js";
 import {
-  eventId,
   isRecordId,
   type LedgerErasure,
   type LedgerEvent,
@@ -53,9 +52,9 @@ export async function projectBatch(input: ProjectionInput): Promise<IndexChange>
   const unindex: { scope: LedgerIndexScope; id: string }[] = [];
   const addedBySubject = groupBySubject(added);
 
-  const gone = new Set(removed.map(eventId));
+  const gone = new Set(removed.map((event) => event.id));
   const eventsAbout = async (subject: string): Promise<readonly LedgerEvent[]> => {
-    const stored = (await store.about(subject)).filter((event) => !gone.has(eventId(event)));
+    const stored = (await store.about(subject)).filter((event) => !gone.has(event.id));
     return [...stored, ...(addedBySubject.get(subject) ?? [])];
   };
 
@@ -65,7 +64,7 @@ export async function projectBatch(input: ProjectionInput): Promise<IndexChange>
     const subject = eventSubject(event.body);
     if (subject && subject !== opaqueSubject) keys.add(subject);
   }
-  for (const event of removed) if (event.body.kind === "activity") unindex.push({ scope: "activity", id: eventId(event) });
+  for (const event of removed) if (event.body.kind === "activity") unindex.push({ scope: "activity", id: event.id });
   for (const event of added) {
     if (event.body.kind === "activity" && eventSubject(event.body) === "") index.push(activityIndexRow(event));
   }
@@ -73,7 +72,7 @@ export async function projectBatch(input: ProjectionInput): Promise<IndexChange>
   for (const key of keys) {
     const [shown, ...rest] = [...(await eventsAbout(key))].sort((left, right) => compareText(left.clock, right.clock));
     if (shown) index.push(activityIndexRow(shown));
-    unindex.push(...rest.map((event) => ({ scope: "activity" as const, id: eventId(event) })));
+    unindex.push(...rest.map((event) => ({ scope: "activity" as const, id: event.id })));
   }
 
   const folded = new Map<string, FoldedRecord | undefined>();
@@ -153,58 +152,61 @@ export async function projectBatch(input: ProjectionInput): Promise<IndexChange>
   return { index, unindex: unindex.filter((row) => !kept.has(`${row.scope}:${row.id}`)) };
 }
 
-/** Compute the whole index from stored events, reading each event as this version understands it. */
-export async function projectAll(
-  store: LedgerStore,
-  commit: (change: { readonly index?: readonly LedgerIndexRow[]; readonly relabel?: readonly LedgerEvent[] }) => Promise<void>,
-): Promise<void> {
-  const records = new Set<string>();
+export interface FullIndex {
+  readonly index: readonly LedgerIndexRow[];
+  /** Events this version reads differently from the one that stored them. */
+  readonly relabel: readonly LedgerEvent[];
+}
+
+/**
+ * Compute the whole index from stored events, reading each event as this
+ * version understands it. Nothing is stored here: the caller replaces the old
+ * index in one commit, so readers never see a partial one.
+ */
+export async function projectAll(store: LedgerStore): Promise<FullIndex> {
+  const records = new Map<string, LedgerEvent[]>();
   const keyed = new Map<string, LedgerEvent>();
+  const index: LedgerIndexRow[] = [];
+  const relabel: LedgerEvent[] = [];
+  const unread = new Set((await store.about(opaqueSubject)).map((event) => event.id));
   await eachEvent(store, async (events) => {
-    const rows: LedgerIndexRow[] = [];
     for (const event of events) {
       const subject = eventSubject(event.body);
+      if ((subject === opaqueSubject) !== unread.has(event.id)) relabel.push(event);
       if (subject === opaqueSubject) continue;
       if (event.body.kind !== "activity") {
-        if (isRecordId(subject)) records.add(subject);
+        if (isRecordId(subject)) push(records, subject, event);
       } else if (!subject) {
-        rows.push(activityIndexRow(event));
+        index.push(activityIndexRow(event));
       } else {
         const shown = keyed.get(subject);
         if (!shown || event.clock < shown.clock) keyed.set(subject, event);
       }
     }
-    await commit({ index: rows, relabel: events });
   });
-  await commit({ index: [...keyed.values()].map(activityIndexRow) });
+  for (const event of keyed.values()) index.push(activityIndexRow(event));
 
   const folded = new Map<string, FoldedRecord>();
   const sources = new Map<string, FoldedRecord[]>();
   const numbers = new Map<string, FoldedRecord[]>();
-  for (const [index, id] of [...records].sort().entries()) {
-    if (index % 200 === 199) await yieldToHost();
-    const record = foldRecord(id, await store.about(id));
+  for (const [position, [id, events]] of [...records].sort(([left], [right]) => compareText(left, right)).entries()) {
+    if (position % 200 === 199) await yieldToHost();
+    const record = foldRecord(id, events);
     if (!record) continue;
     folded.set(id, record);
     for (const target of new Set(record.relations.map(({ relation }) => relation.target))) push(sources, target, record);
     if (record.number) push(numbers, `${record.kind}:${record.number.value}`, record);
   }
-  const graph: TruthGraph = {
+  const truths = await resolveTruths(folded.keys(), {
     record: async (id) => folded.get(id),
     sources: async (id) => sources.get(id) ?? [],
-  };
-  const truths = await resolveTruths(folded.keys(), graph);
-  let rows: LedgerIndexRow[] = [];
-  for (const record of folded.values()) {
+  });
+  for (const [position, record] of [...folded.values()].entries()) {
+    if (position % 200 === 199) await yieldToHost();
     const claims = record.number ? (numbers.get(`${record.kind}:${record.number.value}`) ?? []) : [];
-    rows.push(recordIndexRow(toRecord(record, truths.get(record.id) as LedgerTruth, recordLabel(record, claims))));
-    if (rows.length >= 200) {
-      await commit({ index: rows });
-      await yieldToHost();
-      rows = [];
-    }
+    index.push(recordIndexRow(toRecord(record, truths.get(record.id) as LedgerTruth, recordLabel(record, claims))));
   }
-  await commit({ index: rows });
+  return { index, relabel };
 }
 
 export async function eachEvent(
@@ -252,7 +254,7 @@ export function activityIndexRow(event: LedgerEvent): LedgerIndexRow {
   const paths = (activity.files ?? []).flatMap((file) => [file.path, ...(file.previousPath ? [file.previousPath] : [])]);
   return {
     scope: "activity",
-    id: eventId(event),
+    id: event.id,
     clock: event.clock,
     terms: [
       ...new Set([
@@ -295,6 +297,11 @@ export class ErasureFilter {
     return this.records.size + this.threads.size + this.sessions.size + this.paths.size === 0;
   }
 
+  /** Whether a path is one whose recorded edits were erased. */
+  private erasedPath(path: unknown): boolean {
+    return typeof path === "string" && [...this.paths].some((pattern) => coveragePatternMatches(path, pattern));
+  }
+
   /** Whether an event's own content must go. `erasedDescendants` finds what was built on it. */
   matches({ body }: Pick<LedgerEvent, "body">): boolean {
     // A setting says nothing about the conversation it was made in, and losing one could start
@@ -305,13 +312,7 @@ export class ErasureFilter {
     if (body.kind === "activity") {
       if (this.erasedOrigin(body.activity.origin)) return true;
       if (this.paths.size === 0) return false;
-      return (body.activity.files ?? []).some((file) =>
-        [...this.paths].some(
-          (pattern) =>
-            coveragePatternMatches(file.path, pattern) ||
-            (file.previousPath !== undefined && coveragePatternMatches(file.previousPath, pattern)),
-        ),
-      );
+      return (body.activity.files ?? []).some((file) => this.erasedPath(file.path) || this.erasedPath(file.previousPath));
     }
     if (this.records.has(eventSubject(body))) return true;
     if (body.kind === "receipt" || body.kind === "knowledge") {
@@ -327,13 +328,15 @@ export class ErasureFilter {
     );
   }
 
+  /** Look for anything erased by the names every version uses, since a newer one's bodies cannot be read here. */
   private mentions(value: unknown, depth = 0): boolean {
     if (value === null || typeof value !== "object" || depth > 8) return false;
     return Object.entries(value).some(
       ([key, item]) =>
         (key === "thread" && this.threads.has(String(item))) ||
         (key === "session" && this.sessions.has(String(item))) ||
-        (key === "record" && this.records.has(String(item))) ||
+        ((key === "record" || key === "target") && this.records.has(String(item))) ||
+        ((key === "path" || key === "previousPath") && this.erasedPath(item)) ||
         this.mentions(item, depth + 1),
     );
   }
@@ -356,7 +359,7 @@ export async function erasedDescendants(
   for (const queue = [...seen]; queue.length > 0; ) {
     const id = queue.pop() as string;
     for (const child of [...(await store.children(id)), ...(waiting.get(id) ?? [])]) {
-      const childId = eventId(child);
+      const childId = child.id;
       if (seen.has(childId)) continue;
       seen.add(childId);
       found.set(childId, child);
