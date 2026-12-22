@@ -71,6 +71,8 @@ export const ledgerActivityTypes = [
   "pull-request",
   "release",
   "note",
+  /** Uncommitted changes to these files are gone, because they were undone or thrown away. */
+  "discard",
   "gap",
 ] as const;
 
@@ -96,13 +98,19 @@ export interface LedgerActivity {
     readonly subject: string;
     readonly parents?: readonly string[];
     readonly reverts?: readonly string[];
+    /** When the change was first written. Git keeps it when a commit is amended or rebased. */
+    readonly authoredAt?: string;
   };
   readonly pullRequest?: {
     readonly url: string;
     readonly number?: number;
     readonly state: "open" | "merged" | "closed";
     readonly title?: string;
+    /** The branch it would merge. Only commits made on it are taken for its own. */
+    readonly branch?: string;
   };
+  /** What somebody explained about the work at this moment. It ends up in that work's receipt. */
+  readonly explanation?: LedgerExplanation;
   readonly release?: { readonly version: string; readonly commit?: string; readonly url?: string };
   /** A period this Ledger knows it did not record. */
   readonly gap?: {
@@ -112,6 +120,22 @@ export interface LedgerActivity {
     /** Commits recovered from Git for the same period. */
     readonly recoveredCommits?: number;
   };
+}
+
+/** The words of a person or agent about the work at hand. */
+export interface LedgerExplanation {
+  readonly title?: string;
+  readonly outcome?: LedgerReceiptOutcome;
+  readonly summary?: readonly string[];
+  readonly why?: readonly string[];
+  readonly decisions?: readonly string[];
+  readonly alternatives?: readonly LedgerAlternative[];
+  readonly invariants?: readonly string[];
+  readonly failedApproaches?: readonly string[];
+  readonly followUps?: readonly LedgerFollowUp[];
+  readonly relations?: readonly LedgerRelation[];
+  /** Statements are the writer's own account by default. */
+  readonly basis?: "authored" | "inferred";
 }
 
 export interface LedgerStatement {
@@ -149,6 +173,8 @@ export interface LedgerFollowUp {
 }
 
 export const ledgerRelationTypes = [
+  /** The other record described part of this work. What it said is in this one now, for good. */
+  "absorbs",
   "supersedes",
   "partially-supersedes",
   "reverts",
@@ -179,6 +205,8 @@ interface LedgerRecordFieldsBase {
   readonly title: string;
   readonly areas?: readonly string[];
   readonly files?: readonly string[];
+  /** How many more files there are than are listed. */
+  readonly moreFiles?: number;
   readonly symbols?: readonly string[];
   readonly docs?: readonly string[];
   readonly tags?: readonly string[];

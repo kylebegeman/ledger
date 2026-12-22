@@ -1,5 +1,5 @@
 import type { Ledger } from "./ledger.js";
-import type { LedgerActivity, LedgerCommandOutcome, LedgerFileChange, LedgerOrigin } from "./model.js";
+import type { LedgerActivity, LedgerCommandOutcome, LedgerExplanation, LedgerFileChange, LedgerOrigin } from "./model.js";
 import { classifyCommand, classifyPath, commandActivityType, filterFiles, type LedgerCapturePolicy } from "./policy.js";
 import { clip } from "./text.js";
 
@@ -36,6 +36,8 @@ export interface CommitInput {
   readonly reverts?: readonly string[];
   readonly files?: readonly LedgerFileChange[];
   readonly at?: string;
+  /** Git's author date, which survives amending and rebasing. */
+  readonly authoredAt?: string;
 }
 
 const maxCommandText = 2_000;
@@ -58,7 +60,7 @@ export class LedgerRecorder {
   }
 
   async edit(input: EditInput): Promise<string | undefined> {
-    const all = filterFiles(input.files, this.options.policy).map((file) => withSymbols(file, input.patches?.[file.path]));
+    const all = filterFiles(input.files.map(withPlainPath), this.options.policy).map((file) => withSymbols(file, input.patches?.[file.path]));
     if (all.length === 0) return undefined;
     const { files, moreFiles } = capFiles(all);
     const [id] = await this.ledger.append([
@@ -113,8 +115,9 @@ export class LedgerRecorder {
             subject: this.short(commit.subject, 1_000),
             ...(commit.parents ? { parents: commit.parents } : {}),
             ...(commit.reverts?.length ? { reverts: commit.reverts } : {}),
+            ...(commit.authoredAt ? { authoredAt: new Date(commit.authoredAt).toISOString() } : {}),
           },
-          ...(commit.files ? spreadFiles(filterFiles(commit.files, this.options.policy)) : {}),
+          ...(commit.files ? spreadFiles(filterFiles(commit.files.map(withPlainPath), this.options.policy)) : {}),
         }),
         at: commit.at,
       })),
@@ -142,6 +145,23 @@ export class LedgerRecorder {
 
   async note(text: string, options: { readonly at?: string; readonly key?: string } = {}): Promise<string | undefined> {
     return this.record({ type: "note", summary: this.short(text, 2_000), basis: "authored", ...keyed(options.key) }, options.at);
+  }
+
+  /**
+   * Explain the work at hand. Consolidation puts it into the receipt of what
+   * this run was doing at that moment, once that is recorded, and only once.
+   */
+  async explain(explanation: LedgerExplanation, options: { readonly at?: string; readonly key?: string } = {}): Promise<string | undefined> {
+    const { title, summary, why, decisions, failedApproaches, invariants, followUps } = explanation;
+    const text = title ?? [summary, why, decisions, failedApproaches, invariants].find((items) => items?.length)?.[0] ?? followUps?.[0]?.text ?? "Explained the work";
+    return this.record({ type: "note", summary: this.short(text, 2_000) || "Explained the work", basis: "authored", explanation, ...keyed(options.key) }, options.at);
+  }
+
+  /** Say that uncommitted changes to these files are gone, so nobody waits for them to be finished. */
+  async discard(paths: readonly string[], options: { readonly at?: string; readonly key?: string } = {}): Promise<string | undefined> {
+    const files = filterFiles(paths.map((path) => withPlainPath({ path, kind: "modified" })), this.options.policy);
+    if (files.length === 0) return undefined;
+    return this.record({ type: "discard", summary: `Discarded changes to ${files.length} ${files.length === 1 ? "file" : "files"}`, basis: "observed", ...spreadFiles(files), ...keyed(options.key) }, options.at);
   }
 
   /** Say plainly that part of the history was not recorded. */
@@ -188,6 +208,12 @@ function keyed(key: string | undefined): { readonly key?: string } {
   return key ? { key } : {};
 }
 
+/** One spelling for each path, or the same file would count as two. */
+function withPlainPath(file: LedgerFileChange): LedgerFileChange {
+  const plain = (path: string): string => path.replace(/\/(?:\.?\/)+/g, "/").replace(/^(?:\.\/)+/, "") || path;
+  return { ...file, path: plain(file.path), ...(file.previousPath === undefined ? {} : { previousPath: plain(file.previousPath) }) };
+}
+
 function withSymbols(file: LedgerFileChange, patch: string | undefined): LedgerFileChange {
   if (file.symbols || file.omitted || !patch) return file;
   const symbols = symbolsFromPatch(patch);
@@ -226,8 +252,7 @@ const groupingDirectories = new Set(["apps", "packages", "libs", "lib", "crates"
 
 /** A short name for the part of the project a path belongs to. */
 export function areaOf(path: string): string {
-  const parts = path.split("/");
-  const directories = parts.slice(0, -1);
+  const directories = path.split("/").slice(0, -1).filter((part) => !/^\.{0,2}$/.test(part));
   if (directories.length === 0) return /\.(?:mdx?|txt|rst)$/i.test(path) ? "docs" : "root";
   if (/^docs?$/i.test(directories[0] as string)) return "docs";
   if (/^(?:tests?|spec|__tests__|e2e)$/i.test(directories[0] as string)) return "tests";

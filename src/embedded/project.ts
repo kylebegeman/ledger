@@ -11,7 +11,7 @@ import {
   type LedgerRelation,
   type LedgerTruthStatus,
 } from "./model.js";
-import { isConsolidator, isObservedField, joinChecks, observedOutcome } from "./receipt.js";
+import { isObservedField, isSharedList, joinChecks, observedOutcome } from "./receipt.js";
 import type { LedgerIndexRow } from "./store.js";
 import { tokenize } from "./text.js";
 
@@ -162,9 +162,7 @@ const outcomeOrder: readonly unknown[] = ["attempted", "completed", "landed", "a
  * that got further counts, or the later title.
  */
 function isWritten({ body }: RevisionEvent, name: string): boolean {
-  if (body.kind === "knowledge") return true;
-  if (isObservedField(name)) return body.fields.authored?.includes(name) === true;
-  return body.by === undefined || !isConsolidator(body.by);
+  return body.kind === "knowledge" || !isObservedField(name) || body.fields.authored?.includes(name) === true;
 }
 
 function mergeHeads(
@@ -194,7 +192,8 @@ function mergeHeads(
       continue;
     }
     const written = changed.filter((head) => isWritten(head, name));
-    const deciding = written.length > 0 ? written : changed;
+    // Someone's own list replaces what Ledger worked out. A list that everyone adds to keeps what each of them added.
+    const deciding = written.length > 0 && !isSharedList(name) ? written : changed;
     // Latest first, each value once.
     const choices = new Map<string, RevisionEvent>();
     for (const head of [...deciding].sort((left, right) => compareEvents(right, left))) {
@@ -323,6 +322,7 @@ function commonAncestors(revisions: readonly RevisionEvent[], heads: readonly Re
 }
 
 const relationStatus: Partial<Record<LedgerRelation["type"], LedgerTruthStatus>> = {
+  absorbs: "superseded",
   supersedes: "superseded",
   "partially-supersedes": "partially-superseded",
   reverts: "reverted",
@@ -344,7 +344,7 @@ interface Judgment {
   readonly event: string;
   readonly clock: string;
   readonly answers: readonly string[];
-  /** The record whose relation makes the judgment. An assessment stands on its own. */
+  /** The record whose relation makes the judgment, if it only counts while that one holds. */
   readonly source?: string;
   readonly truth: LedgerTruth;
 }
@@ -354,7 +354,8 @@ interface Judgment {
  *
  * A judgment is an assessment, or another record's relation. A relation counts
  * only while the record that declares it holds itself, so reverting a
- * replacement brings back what it replaced. Of the judgments that count, one
+ * replacement brings back what it replaced. A record that was absorbed is the
+ * exception, because its work is described elsewhere now. Of the judgments that count, one
  * that another names in `answers` is out, and the latest of the rest decides.
  * Answers matter because clocks can be wrong: without them, a judgment dated in
  * 2099 could never be overruled.
@@ -433,8 +434,9 @@ function judgmentsOf(record: FoldedRecord, sources: readonly FoldedRecord[]): re
         event,
         clock,
         answers,
-        source: source.id,
-        truth: { status, reason: relation.note ?? source.fields.title, since: at, by: source.fields.origin, source: source.id },
+        // What was absorbed lives on in the other record, whatever becomes of the work itself.
+        ...(relation.type === "absorbs" ? {} : { source: source.id }),
+        truth: { status, reason: relation.note ?? (relation.type === "absorbs" ? `This is part of "${source.fields.title}" now.` : source.fields.title), since: at, by: source.fields.origin, source: source.id },
       });
     }
   }

@@ -69,7 +69,7 @@ export async function readCommits(options: ReadCommitsOptions): Promise<readonly
     "--raw",
     "--numstat",
     "--abbrev=40",
-    "--format=%x1e%H%x1f%P%x1f%cI%x1f%s%x1f%b%x1d",
+    "--format=%x1e%H%x1f%P%x1f%cI%x1f%aI%x1f%s%x1f%b%x1d",
     ...wanted,
     "--",
   ]);
@@ -78,7 +78,7 @@ export async function readCommits(options: ReadCommitsOptions): Promise<readonly
 
 function parseCommit(text: string): CommitInput {
   const end = text.indexOf("\x1d");
-  const [sha = "", parents = "", at = "", subject = "", body = ""] = text.slice(0, end).split("\x1f");
+  const [sha = "", parents = "", at = "", authoredAt = "", subject = "", body = ""] = text.slice(0, end).split("\x1f");
   const files = new Map<string, LedgerFileChange>();
   for (const line of text.slice(end + 1).split("\n")) {
     const raw = /^:\d+ \d+ [0-9a-f]+ [0-9a-f]+ ([A-Z])\d*\t(.+)$/.exec(line);
@@ -97,6 +97,7 @@ function parseCommit(text: string): CommitInput {
     sha,
     subject: subject || sha.slice(0, 12),
     at,
+    ...(authoredAt ? { authoredAt } : {}),
     parents: parents.split(" ").filter(Boolean),
     files: [...files.values()],
     ...(reverts.length > 0 ? { reverts } : {}),

@@ -2,7 +2,7 @@
  * `@kylebegeman/ledger/capture`: record what happens in a project and turn it
  * into receipts, without calling a model.
  */
-export { annotateReceipt, consolidateSession, type AnnotateInput, type ConsolidateOptions } from "../consolidate.js";
+export { annotateReceipt, consolidateSession, type ConsolidateOptions } from "../consolidate.js";
 export { checkpointCapture, readCommits, resumeCapture } from "../gitHistory.js";
 export type { CaptureTarget, ReadCommitsOptions, ResumeResult } from "../gitHistory.js";
 export { classifyCommand, classifyPath, filterFiles } from "../policy.js";
