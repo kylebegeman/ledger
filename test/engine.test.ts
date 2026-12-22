@@ -145,6 +145,40 @@ describe("Ledger engine", () => {
     await expect(access(path.join(workspace.ledgerRoot, "daemon.json"))).rejects.toThrow();
   });
 
+  it("replays missed events to a client that reconnects, or tells it to reload", async () => {
+    const workspace = await fixtureWorkspace();
+    engine = await startLedgerEngine(workspace, { port: 0, version: "0.0.0-replay", watch: false });
+    const { url } = engine;
+    const listen = async (until: string, lastEventId?: string): Promise<string> => {
+      const controller = new AbortController();
+      const response = await fetch(`${url}events`, { signal: controller.signal, headers: lastEventId ? { "last-event-id": lastEventId } : {} });
+      const reader = response.body!.getReader();
+      const decoder = new TextDecoder();
+      let received = "";
+      while (!received.includes(until)) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        received += decoder.decode(value, { stream: true });
+      }
+      controller.abort();
+      await reader.cancel().catch(() => undefined);
+      return received;
+    };
+    engine.broadcast("rebuilt", { documents: 1 });
+    const first = await listen("event: ready");
+    expect(first).not.toContain("event: rebuilt");
+    const last = /id: (\S+)/.exec(first)?.[1] as string;
+    engine.broadcast("records-changed", { hits: 7 });
+    engine.broadcast("rebuilt", { documents: 2 });
+    const second = await listen('"documents":2', last);
+    expect(second).toContain('"hits":7');
+    expect(second).not.toContain('"documents":1');
+    expect(await listen("event: resync", "1-1")).toContain("event: resync");
+    // Older than the events the engine keeps.
+    for (let index = 0; index < 300; index += 1) engine.broadcast("rebuilt", { documents: index });
+    expect(await listen("event: resync", last)).not.toContain("event: rebuilt");
+  });
+
   it("speaks MCP over Streamable HTTP and publishes a server card", async () => {
     const workspace = await fixtureWorkspace();
     engine = await startLedgerEngine(workspace, { port: 0, version: "0.0.0-mcp", watch: false });

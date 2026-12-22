@@ -6315,6 +6315,493 @@
       }
     },
     {
+      "name": "memory.status",
+      "title": "Show an embedded Ledger",
+      "description": "Report an embedded Ledger's identity, size, conflicts, and gaps.",
+      "workspace": "none",
+      "mutates": false,
+      "interactive": false,
+      "cli": {
+        "path": [
+          "memory",
+          "status"
+        ],
+        "aliases": [],
+        "usage": "ledger memory status [--store <file>] [--json]",
+        "json": true,
+        "flags": {
+          "store": {
+            "type": "string",
+            "field": "store"
+          }
+        }
+      },
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "store": {
+            "description": "Embedded Ledger file. Defaults to LEDGER_STORE. A .jsonl file uses the plain-text store.",
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096
+          }
+        },
+        "additionalProperties": false
+      },
+      "output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "ledger": {
+            "type": "string"
+          },
+          "replica": {
+            "type": "string"
+          },
+          "conflicts": {
+            "type": "number"
+          },
+          "gaps": {
+            "type": "number"
+          }
+        },
+        "required": [
+          "ledger",
+          "replica",
+          "conflicts",
+          "gaps"
+        ],
+        "additionalProperties": {}
+      }
+    },
+    {
+      "name": "memory.import",
+      "title": "Import into an embedded Ledger",
+      "description": "Copy this repository's records, or a bundle, into an embedded Ledger.",
+      "workspace": "none",
+      "mutates": true,
+      "interactive": false,
+      "cli": {
+        "path": [
+          "memory",
+          "import"
+        ],
+        "aliases": [],
+        "usage": "ledger memory import [--store <file>] [--repository <identity> | --bundle <file>] [--json]",
+        "json": true,
+        "flags": {
+          "store": {
+            "type": "string",
+            "field": "store"
+          },
+          "bundle": {
+            "type": "string",
+            "field": "bundle"
+          },
+          "repository": {
+            "type": "string",
+            "field": "repository"
+          }
+        }
+      },
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "store": {
+            "description": "Embedded Ledger file. Defaults to LEDGER_STORE. A .jsonl file uses the plain-text store.",
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096
+          },
+          "bundle": {
+            "description": "Bundle file written by memory export.",
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096
+          },
+          "repository": {
+            "description": "Repository identity shared by every checkout, for example github.com/owner/name.",
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 500
+          }
+        },
+        "additionalProperties": false
+      },
+      "output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {},
+        "additionalProperties": {}
+      }
+    },
+    {
+      "name": "memory.export",
+      "title": "Export an embedded Ledger",
+      "description": "Write an embedded Ledger as a bundle or as Markdown records.",
+      "workspace": "none",
+      "mutates": true,
+      "interactive": false,
+      "cli": {
+        "path": [
+          "memory",
+          "export"
+        ],
+        "aliases": [],
+        "usage": "ledger memory export [--store <file>] (--bundle <file> | --markdown <directory>) [--json]",
+        "json": true,
+        "flags": {
+          "store": {
+            "type": "string",
+            "field": "store"
+          },
+          "bundle": {
+            "type": "string",
+            "field": "bundle"
+          },
+          "markdown": {
+            "type": "string",
+            "field": "markdown"
+          }
+        }
+      },
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "store": {
+            "description": "Embedded Ledger file. Defaults to LEDGER_STORE. A .jsonl file uses the plain-text store.",
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096
+          },
+          "bundle": {
+            "description": "Bundle file to create.",
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096
+          },
+          "markdown": {
+            "description": "New directory for Markdown records.",
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096
+          }
+        },
+        "additionalProperties": false
+      },
+      "output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "files": {
+            "type": "number"
+          }
+        },
+        "required": [
+          "path",
+          "files"
+        ],
+        "additionalProperties": {}
+      }
+    },
+    {
+      "name": "memory.sync",
+      "title": "Sync two embedded Ledgers",
+      "description": "Bring two copies of one embedded Ledger level.",
+      "workspace": "none",
+      "mutates": true,
+      "interactive": false,
+      "cli": {
+        "path": [
+          "memory",
+          "sync"
+        ],
+        "aliases": [],
+        "usage": "ledger memory sync --with <file> [--store <file>] [--json]",
+        "json": true,
+        "flags": {
+          "store": {
+            "type": "string",
+            "field": "store"
+          },
+          "with": {
+            "type": "string",
+            "field": "with"
+          }
+        }
+      },
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "store": {
+            "description": "Embedded Ledger file. Defaults to LEDGER_STORE. A .jsonl file uses the plain-text store.",
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096
+          },
+          "with": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096,
+            "description": "The other copy. Created when it does not exist."
+          }
+        },
+        "required": [
+          "with"
+        ],
+        "additionalProperties": false
+      },
+      "output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "pulled": {
+            "type": "number"
+          },
+          "pushed": {
+            "type": "number"
+          }
+        },
+        "required": [
+          "pulled",
+          "pushed"
+        ],
+        "additionalProperties": {}
+      }
+    },
+    {
+      "name": "memory.brief",
+      "title": "Brief an agent from an embedded Ledger",
+      "description": "Collect decisions, constraints, failed approaches, and checks for a task.",
+      "workspace": "none",
+      "mutates": false,
+      "interactive": false,
+      "cli": {
+        "path": [
+          "memory",
+          "brief"
+        ],
+        "aliases": [],
+        "usage": "ledger memory brief [task] [--file <path>] [--budget <tokens>] [--store <file>] [--json]",
+        "json": true,
+        "positionals": {
+          "field": "task",
+          "min": 0,
+          "join": true
+        },
+        "flags": {
+          "store": {
+            "type": "string",
+            "field": "store"
+          },
+          "file": {
+            "type": "string[]",
+            "field": "files"
+          },
+          "budget": {
+            "type": "number",
+            "field": "budget"
+          }
+        }
+      },
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "store": {
+            "description": "Embedded Ledger file. Defaults to LEDGER_STORE. A .jsonl file uses the plain-text store.",
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096
+          },
+          "task": {
+            "description": "The task, in words.",
+            "type": "string",
+            "maxLength": 4000
+          },
+          "files": {
+            "description": "Files the task touches.",
+            "maxItems": 200,
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 4096
+            }
+          },
+          "budget": {
+            "description": "Approximate token budget.",
+            "type": "integer",
+            "exclusiveMinimum": 0,
+            "maximum": 20000
+          }
+        },
+        "additionalProperties": false
+      },
+      "output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "text": {
+            "type": "string"
+          },
+          "tokens": {
+            "type": "number"
+          },
+          "omitted": {
+            "type": "number"
+          }
+        },
+        "required": [
+          "text",
+          "tokens",
+          "omitted"
+        ],
+        "additionalProperties": {}
+      }
+    },
+    {
+      "name": "memory.search",
+      "title": "Search an embedded Ledger",
+      "description": "Rank an embedded Ledger's receipts and knowledge against words.",
+      "workspace": "none",
+      "mutates": false,
+      "interactive": false,
+      "cli": {
+        "path": [
+          "memory",
+          "search"
+        ],
+        "aliases": [],
+        "usage": "ledger memory search <words> [--limit <n>] [--store <file>] [--json]",
+        "json": true,
+        "positionals": {
+          "field": "query",
+          "min": 1,
+          "join": true
+        },
+        "flags": {
+          "store": {
+            "type": "string",
+            "field": "store"
+          },
+          "limit": {
+            "type": "number",
+            "field": "limit"
+          }
+        }
+      },
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "store": {
+            "description": "Embedded Ledger file. Defaults to LEDGER_STORE. A .jsonl file uses the plain-text store.",
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096
+          },
+          "query": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1000,
+            "description": "Words to search for."
+          },
+          "limit": {
+            "description": "Maximum results.",
+            "type": "integer",
+            "exclusiveMinimum": 0,
+            "maximum": 200
+          }
+        },
+        "required": [
+          "query"
+        ],
+        "additionalProperties": false
+      },
+      "output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "results": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "score": {
+                  "type": "number"
+                }
+              },
+              "required": [
+                "score"
+              ],
+              "additionalProperties": {}
+            }
+          }
+        },
+        "required": [
+          "results"
+        ],
+        "additionalProperties": {}
+      }
+    },
+    {
+      "name": "memory.handoff",
+      "title": "Hand a project over",
+      "description": "Summarize recent work, open work, known problems, and decisions in force.",
+      "workspace": "none",
+      "mutates": false,
+      "interactive": false,
+      "cli": {
+        "path": [
+          "memory",
+          "handoff"
+        ],
+        "aliases": [],
+        "usage": "ledger memory handoff [--store <file>] [--json]",
+        "json": true,
+        "flags": {
+          "store": {
+            "type": "string",
+            "field": "store"
+          }
+        }
+      },
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "store": {
+            "description": "Embedded Ledger file. Defaults to LEDGER_STORE. A .jsonl file uses the plain-text store.",
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096
+          }
+        },
+        "additionalProperties": false
+      },
+      "output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "text": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "text"
+        ],
+        "additionalProperties": {}
+      }
+    },
+    {
       "name": "mcp",
       "title": "Start the MCP server",
       "description": "Start a stdio Model Context Protocol server exposing Ledger tools for agents.",
