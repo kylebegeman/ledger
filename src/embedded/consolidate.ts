@@ -67,8 +67,15 @@ export async function consolidateSession(ledger: Ledger, options: ConsolidateOpt
       const known = assigned.get(unit) ?? [];
       const works = unit.edits.length + unit.commits.length > 0;
       // Words that are in a receipt already stay there, unless this computer sees that it is about other work.
-      const mayTake = (receipt: LedgerReceipt): boolean => receipt.id === known[0]?.id || absorbed.has(receipt.id) || ((works || used.has(receipt.id)) && view.canMove(receipt));
-      const notes = [...unit.notes, ...unit.remarks].filter((note) => (holders.get(note.id) ?? []).every(mayTake));
+      const mayTake = (note: LedgerActivityRecord, receipt: LedgerReceipt): boolean => (works || used.has(receipt.id)) && view.canMove(note, receipt);
+      const notes: LedgerActivityRecord[] = [];
+      for (const note of [...unit.notes, ...unit.remarks]) {
+        const elsewhere = (holders.get(note.id) ?? []).filter((receipt) => receipt.id !== known[0]?.id && !absorbed.has(receipt.id));
+        if (!elsewhere.every((receipt) => mayTake(note, receipt))) continue;
+        // Somebody who knows more took them out of here, so they are not put back.
+        if (elsewhere.length > 0 && known[0] && !view.complete && (await ledger.revisions(known[0].id)).some(({ fields }) => explanationsIn(fields as LedgerReceiptFields).includes(note.id))) continue;
+        notes.push(note);
+      }
       const receipt = known[0] ? await refresh(ledger, view, known[0].id, unit, notes, holders) : await create(ledger, view, unit, notes, holders, absorbed);
       if (!receipt) return;
       for (const other of known.slice(1)) await absorb(ledger, receipt.id, other.id);
@@ -79,7 +86,7 @@ export async function consolidateSession(ledger: Ledger, options: ConsolidateOpt
   for (const receipt of existing) {
     if (!used.has(receipt.id) && isInForce(receipt.truth.status) && !isDetached(receipt)) await attempt(() => settleLeftover(ledger, view, receipt.id, written));
   }
-  await attempt(async () => placeWords(ledger, view, await placesOf(ledger, view.timeline.units, written, holders, used), holders));
+  await attempt(async () => placeWords(ledger, view, await placesOf(ledger, view.timeline.units, written, holders, used), holders, written));
   // People can still write in a receipt after another one took it in.
   for (const receipt of existing) for (const target of absorbedIds(receipt)) await attempt(() => absorb(ledger, receipt.id, target, true));
   if (problems.length > 0) throw problems[0];
@@ -98,7 +105,7 @@ function isOpen({ fields }: LedgerReceipt): boolean {
 }
 
 /** Whether somebody said which commits a receipt is about. Then nothing here knows better, and other commits get their own. */
-function isDetached({ fields }: LedgerReceipt): boolean {
+function isDetached({ fields }: Pick<LedgerReceipt, "fields">): boolean {
   return fields.authored?.includes("commits") === true;
 }
 
@@ -132,14 +139,16 @@ function assignReceipts(view: SessionView, existing: readonly LedgerReceipt[]): 
     if (chosen.length > 0) assigned.set(unit, chosen);
     for (const receipt of chosen) used.add(receipt.id);
   }
-  const byFiles = (receipt: LedgerReceipt): WorkUnit | undefined => {
+  const byFiles = (receipt: LedgerReceipt, edits: readonly string[]): WorkUnit | undefined => {
     const files = new Set(receipt.fields.files);
     const shares = (unit: WorkUnit): number => unit.files.filter((file) => files.has(file)).length;
-    return open && shares(open) > 0 ? open : units.filter((unit) => unit.commits.length > 0 && shares(unit) > 0).sort((left, right) => shares(right) - shares(left))[0];
+    return open && (shares(open) > 0 || open.edits.some((edit) => edits.includes(edit.id))) ? open : units.filter((unit) => unit.commits.length > 0 && shares(unit) > 0).sort((left, right) => shares(right) - shares(left))[0];
   };
   for (const receipt of existing.filter((item) => isOpen(item) && !isDetached(item) && !absorbed.has(item.id)).sort(byId)) {
     const edits = view.editsBehind(receipt.fields);
-    const unit = edits.length > 0 ? view.timeline.busiest(edits, receipt.fields.files) : byFiles(receipt);
+    // One that says exactly what is open stays with that, however much of the same edits was committed. Whoever
+    // does not know all of its work leaves it with what is open as well, as long as that has any of its work.
+    const unit = open && isSame("files", receipt.fields.files, open.files) ? open : edits.length > 0 && view.holds(receipt.fields) ? view.timeline.busiest(edits, receipt.fields.files) : byFiles(receipt, edits);
     if (unit) assigned.set(unit, [...(assigned.get(unit) ?? []), receipt]);
   }
   for (const unit of units.filter((item) => item.edits.length + item.commits.length === 0)) {
@@ -392,6 +401,12 @@ function combine(fields: LedgerReceiptFields, seen: Observation, { replace, view
     completedAt: latest(fields.completedAt, seen.completedAt),
     activity: replace ? seen.activity : { edits: most("edits"), commands: most("commands"), files: most("files"), additions: most("additions"), deletions: most("deletions") },
   };
+}
+
+/** What a commit calls its work. */
+function subjectOf({ commits }: WorkUnit): string | undefined {
+  const commit = commits.at(-1)?.activity.commit;
+  return commit && (clip(commit.subject, 200) || `Commit ${commit.sha.slice(0, 10)}`);
 }
 
 /** What work is called that nobody named. */
@@ -664,7 +679,7 @@ function wordsFrom(fields: LedgerReceiptFields, id: string): Words {
 }
 
 /** What changes in a receipt when the words of these explanations go. What others said as well stays. */
-function withoutWords(fields: LedgerReceiptFields, ids: ReadonlySet<string>): Partial<LedgerReceiptFields> {
+function withoutWords(fields: LedgerReceiptFields, ids: ReadonlySet<string>, subject?: string): Partial<LedgerReceiptFields> {
   const left = (item: Sourced): readonly Sourced[] => {
     const evidence = item.evidence?.filter((id) => !ids.has(id));
     if (!evidence || evidence.length === item.evidence?.length) return [item];
@@ -673,7 +688,7 @@ function withoutWords(fields: LedgerReceiptFields, ids: ReadonlySet<string>): Pa
   const named = !fields.authored?.includes("title") && (fields.evidence ?? []).some((item) => item.note === titleMark && ids.has(item.ref));
   return changesBetween(fields, {
     ...fields,
-    ...(named ? { title: plainTitle(fields.request, fields.areas) } : {}),
+    ...(named ? { title: subject ?? plainTitle(fields.request, fields.areas) } : {}),
     ...Object.fromEntries(wordLists.map((name) => [name, listIn(fields, name).flatMap(left)])),
     evidence: (fields.evidence ?? []).filter((item) => !(isExplanation(item.note) && ids.has(item.ref))),
   });
@@ -684,13 +699,14 @@ function withoutWords(fields: LedgerReceiptFields, ids: ReadonlySet<string>): Pa
  * together can be committed apart, and only then is it known which is which.
  * They are in the right one already, so nothing is lost on the way.
  */
-async function placeWords(ledger: Ledger, view: SessionView, places: ReadonlyMap<string, string>, holders: Holders): Promise<void> {
+async function placeWords(ledger: Ledger, view: SessionView, places: ReadonlyMap<LedgerActivityRecord, string>, holders: Holders, written: ReadonlyMap<WorkUnit, string>): Promise<void> {
+  const subjects = new Map([...written].flatMap(([unit, id]) => (unit.commits.length > 0 ? [[id, subjectOf(unit)] as const] : [])));
   const misplaced = new Map<string, { readonly target: string; readonly notes: Set<string> }>();
   for (const [note, target] of places) {
-    for (const receipt of holders.get(note) ?? []) {
-      if (receipt.id === target || !isInForce(receipt.truth.status) || !view.canMove(receipt)) continue;
+    for (const receipt of holders.get(note.id) ?? []) {
+      if (receipt.id === target || !isInForce(receipt.truth.status) || !view.canMove(note, receipt)) continue;
       const { notes } = misplaced.get(receipt.id) ?? { notes: new Set<string>() };
-      misplaced.set(receipt.id, { target, notes: notes.add(note) });
+      misplaced.set(receipt.id, { target, notes: notes.add(note.id) });
     }
   }
   for (const [id, { target, notes }] of misplaced) {
@@ -704,7 +720,7 @@ async function placeWords(ledger: Ledger, view: SessionView, places: ReadonlyMap
     await ledger.update(
       id,
       async (record) => {
-        const patch = withoutWords(record.fields as LedgerReceiptFields, notes);
+        const patch = withoutWords(record.fields as LedgerReceiptFields, notes, subjects.get(id));
         return Object.keys(patch).length > 0 ? patch : undefined;
       },
       { origin: consolidator },
@@ -713,8 +729,8 @@ async function placeWords(ledger: Ledger, view: SessionView, places: ReadonlyMap
 }
 
 /** The receipt each explanation belongs in, as far as it is in there. */
-async function placesOf(ledger: Ledger, units: readonly WorkUnit[], written: ReadonlyMap<WorkUnit, string>, holders: Holders, used: ReadonlySet<string>): Promise<ReadonlyMap<string, string>> {
-  const places = new Map<string, string>();
+async function placesOf(ledger: Ledger, units: readonly WorkUnit[], written: ReadonlyMap<WorkUnit, string>, holders: Holders, used: ReadonlySet<string>): Promise<ReadonlyMap<LedgerActivityRecord, string>> {
+  const places = new Map<LedgerActivityRecord, string>();
   for (const unit of units) {
     const id = written.get(unit);
     const receipt = id === undefined ? undefined : ((await ledger.record(id)) as LedgerReceipt);
@@ -723,7 +739,7 @@ async function placesOf(ledger: Ledger, units: readonly WorkUnit[], written: Rea
       // Words about work that is gone belong in the receipt it had.
       const homes = unit.edits.length + unit.commits.length > 0 ? [] : (holders.get(note.id) ?? []).filter((holder) => !used.has(holder.id) && isInForce(holder.truth.status));
       const [home = here.has(note.id) ? id : undefined] = homes.map((holder) => holder.id).sort(compareText);
-      if (home !== undefined) places.set(note.id, home);
+      if (home !== undefined) places.set(note, home);
     }
   }
   return places;
@@ -876,16 +892,21 @@ class SessionView {
     return this.timeline.position.has(id);
   }
 
-  /** Whether this computer knows all the work of a receipt, and so also what does not belong in it. */
-  canMove(receipt: LedgerReceipt): boolean {
-    return receipt.fields.origin.session === this.session && !isDetached(receipt) && this.holds(receipt.fields);
+  /** Whether this computer knows all that an explanation can be about, and all the work of the receipt it is in. */
+  canMove(note: LedgerActivityRecord, { fields }: Pick<LedgerReceipt, "fields">): boolean {
+    return (this.complete || this.timeline.placed.has(note.id)) && fields.origin.session === this.session && !isDetached({ fields }) && this.holds(fields);
   }
 
   /** The latest explanation in a receipt that gives it a name, or that says how it ended and was not followed by more work. */
-  lastSaid(fields: LedgerReceiptFields, { notes, edits, commits }: WorkUnit, name: "title" | "outcome"): LedgerActivityRecord | undefined {
-    const applied = new Set(explanationsIn(fields));
-    const said = notes.filter((note) => applied.has(note.id) && note.activity.explanation?.[name] !== undefined).at(-1);
+  lastSaid(fields: LedgerReceiptFields, { notes, remarks, edits, commits }: WorkUnit, name: "title" | "outcome"): LedgerActivityRecord | undefined {
     const { timeline } = this;
+    const here = new Set(notes);
+    const said = explanationsIn(fields)
+      .flatMap((id) => timeline.items[timeline.position.get(id) ?? -1] ?? [])
+      // One that belongs elsewhere still counts as long as this computer cannot move it there.
+      .filter((note) => note.activity.explanation?.[name] !== undefined && !remarks.includes(note) && (here.has(note) || !this.canMove(note, { fields })))
+      .sort((left, right) => timeline.at(left) - timeline.at(right))
+      .at(-1);
     return said && name === "outcome" && [...edits, ...commits].some((item) => timeline.at(item) > timeline.at(said)) ? undefined : said;
   }
 
@@ -935,11 +956,11 @@ class SessionView {
       item === undefined || item.activity.commit || item.activity.explanation ? [] : [{ kind: "activity", ref: item.id, ...(item === edited && !unit.edits.includes(item) ? { note: otherMark } : {}) }],
     );
     const times = [first.at, last.at, commit?.at, ...checks.map((item) => item.at)].filter((value) => value !== undefined);
-    const subject = commit?.activity.commit;
+    const subject = subjectOf(unit);
     return {
       origin,
       ...(request ? { request: request.activity.summary } : {}),
-      ...(subject ? { subject: clip(subject.subject, 200) || `Commit ${subject.sha.slice(0, 10)}` } : {}),
+      ...(subject ? { subject } : {}),
       files: about,
       moreFiles: unit.moreFiles,
       symbols: [...symbols],

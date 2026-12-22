@@ -280,7 +280,7 @@ async function tell(seed: number, coverage: StoryCoverage): Promise<void> {
   const landed = new Set<string>();
   let shas = 0;
   let pushed: string | undefined;
-  let pull: { readonly url: string; readonly base: string; open: boolean } | undefined;
+  let pull: { readonly url: string; readonly base: string; state: "open" | "merged" | "closed" } | undefined;
   let pulls = 0;
   /** Commits whose receipt was erased. Work that is added to them later has none either. */
   const forgotten = new Set<{ readonly files: readonly string[] }>();
@@ -343,13 +343,14 @@ async function tell(seed: number, coverage: StoryCoverage): Promise<void> {
       if (files.length > 0) coverage.discarded += 1;
     } else if (choice < 0.77 && commits.length > 0) {
       pushed = commits.at(-1)!.sha;
-      if (!pull?.open && next() < 0.8) {
-        pull = { url: pull && !pull.open && next() < 0.3 && !landed.size ? pull.url : `https://example.com/pull/${(pulls += 1)}`, base: pick(["main", "main", "develop"]), open: true };
+      if (pull?.state !== "open" && next() < 0.8) {
+        // One that was closed can be opened again.
+        pull = { url: pull?.state === "closed" && next() < 0.5 ? pull.url : `https://example.com/pull/${(pulls += 1)}`, base: pick(["main", "main", "develop"]), state: "open" };
         await work.pullRequest({ url: pull.url, state: "open", branch: "topic", base: pull.base, head: pushed });
       }
-    } else if (choice < 0.88 && pull?.open && pushed) {
+    } else if (choice < 0.88 && pull?.state === "open" && pushed) {
       const state = pick(["merged", "merged", "closed"] as const);
-      pull.open = false;
+      pull.state = state;
       const merged = commits.slice(0, commits.findIndex(({ sha }) => sha === pushed) + 1);
       if (state === "merged" && pull.base === "main") for (const { sha } of merged) landed.add(sha);
       const squashed = state === "merged" && next() < 0.5 ? { mergeCommit: (shas += 1).toString(16).padStart(40, "e") } : {};
@@ -412,11 +413,13 @@ async function tell(seed: number, coverage: StoryCoverage): Promise<void> {
       expect([word, having.length > 0]).toEqual([word, true]);
       continue;
     }
-    expect([word, having.length]).toEqual([word, 1]);
+    // One that a person took a commit out of keeps what another computer put there in the meantime.
+    const [receipt, ...more] = having.filter(({ fields }) => !fields.authored?.includes("commits"));
+    expect([word, receipt !== undefined, more.length]).toEqual([word, true, 0]);
     const share = ({ fields }: LedgerReceipt): number => (fields.outcome === "abandoned" ? 0 : files.filter((file) => fields.files?.includes(file)).length);
     const shares = holding.map(share);
     if (shares.filter((count) => count > 0).length > 1) coverage.split += 1;
-    expect([word, share(having[0]!)]).toEqual([word, Math.max(...shares)]);
+    expect([word, share(receipt!)]).toEqual([word, Math.max(...shares)]);
   }
   coverage.tasks += tasks.length;
   for (const { sha } of commits) {

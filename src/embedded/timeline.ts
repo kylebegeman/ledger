@@ -52,6 +52,8 @@ export class Timeline {
   readonly open: WorkUnit | undefined;
   /** Position of each activity. */
   readonly position: ReadonlyMap<string, number>;
+  /** Explanations whose place depends on nothing that happened before the first thing here. */
+  readonly placed = new Set<string>();
   private readonly files = new Map<string, OpenFile[]>();
   private readonly commits = new Map<string, LedgerActivityRecord>();
   /** Which files of each edit went into which change. One edit can be spread over several. */
@@ -91,17 +93,29 @@ export class Timeline {
   /**
    * The change that most files of these edits went into, or most of the named
    * ones if any did. Of two equal ones, the one that is committed, and then the
-   * first.
+   * first. A file that went into several counts for the one with most of the edits.
    */
   busiest(edits: readonly string[], among?: readonly string[]): WorkUnit | undefined {
-    const files = new Map<WorkUnit, Set<string>>();
+    const wanted = among && new Set(among);
+    const files = new Map<string, Map<WorkUnit, number>>();
     for (const id of edits) {
       for (const [unit, paths] of this.parts.get(id) ?? []) {
-        for (const path of paths) if (!among || among.includes(path)) files.set(unit, (files.get(unit) ?? new Set()).add(path));
+        for (const path of paths) {
+          if (wanted?.has(path) === false) continue;
+          const counts = files.get(path) ?? new Map<WorkUnit, number>();
+          files.set(path, counts.set(unit, (counts.get(unit) ?? 0) + 1));
+        }
       }
     }
     if (files.size === 0 && among) return this.busiest(edits);
-    return [...files].sort(([left, some], [right, others]) => others.size - some.size || Number(left === this.open) - Number(right === this.open) || this.order(left) - this.order(right))[0]?.[0];
+    const most = (counts: ReadonlyMap<WorkUnit, number>): WorkUnit | undefined =>
+      [...counts].sort(([left, some], [right, others]) => others - some || Number(left === this.open) - Number(right === this.open) || this.order(left) - this.order(right))[0]?.[0];
+    const units = new Map<WorkUnit, number>();
+    for (const counts of files.values()) {
+      const unit = most(counts) as WorkUnit;
+      units.set(unit, (units.get(unit) ?? 0) + 1);
+    }
+    return most(units);
   }
 
   private order(unit: WorkUnit): number {
@@ -171,7 +185,7 @@ export class Timeline {
       if (moved) this.close(moved);
       // The old name of a file that was committed before is a change of its own: it is gone.
       if (kind === "renamed" && previousPath !== undefined && previousPath !== path && !moved?.created) {
-        this.keep({ path: previousPath, place, repository: origin.repository, edits: [...(moved?.edits ?? []), item], created: false });
+        this.keep({ path: previousPath, place, repository: origin.repository, edits: [...(moved?.edits ?? []), item], created: false, unsure: true });
       }
       if (kind === "deleted" && known?.created) {
         this.drop(known, item);
@@ -319,13 +333,20 @@ export class Timeline {
     const from = (step: 1 | -1): WorkUnit | null | undefined => {
       const edits: string[] = [];
       let gone = false;
+      const place = (): void => void (step === -1 && !onlyBefore && this.placed.add((this.items[index] as LedgerActivityRecord).id));
       for (let position = index + step; position >= 0 && position < this.items.length; position += step) {
         const item = this.items[position] as LedgerActivityRecord;
         if (!wanted(item)) continue;
-        if (item.activity.explanation && edits.length + Number(gone) > 0) break;
+        if (item.activity.explanation && edits.length + Number(gone) > 0) {
+          place();
+          break;
+        }
+        // What a run was asked comes before what it did.
+        if (item.activity.type === "request") place();
         if (this.parts.has(item.id)) edits.push(item.id);
         else if ((this.dropped.get(item.id) ?? -1) > index) gone = true;
         const unit = committed.get(item.id);
+        if (unit) place();
         // Files can be taken out of a commit again, and then it matters where most of them went.
         if (unit) return this.busiest(edits) ?? (gone ? null : (this.busiest(this.contents.get(item.id) ?? []) ?? unit));
       }
