@@ -233,7 +233,7 @@ export async function buildHandoff(ledger: Ledger, options: { readonly recent?: 
     ledger.records({ status: ["disputed"], limit: 20 }),
     ledger.records({ conflicted: true, limit: 20 }),
     ledger.activity({ types: ["gap"], limit: 5 }),
-    ledger.activity({ types: ["release"], limit: 1 }),
+    ledger.activity({ types: ["release"], limit: 20 }),
   ]);
   const attempted = await ledger.records({ kind: "receipt", inForce: true, outcomes: ["attempted"], limit: 10 });
   const receipts = (records: readonly LedgerRecord[]): readonly LedgerReceipt[] => records.filter((record): record is LedgerReceipt => record.kind === "receipt");
@@ -247,7 +247,8 @@ export async function buildHandoff(ledger: Ledger, options: { readonly recent?: 
   }
   const knowledge = all.filter((record) => record.fields.type !== "regression");
   const problems = [...regressions, ...disputed.items.filter((record) => !regressions.some((other) => other.id === record.id))];
-  const release = releases.items[0];
+  // An older tag can be fetched after a newer one was recorded.
+  const [release] = [...releases.items].sort((left, right) => compareText(right.at, left.at));
   const handoff = {
     recent,
     openWork,

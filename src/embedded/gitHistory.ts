@@ -187,8 +187,30 @@ export async function resumeCapture(ledger: Ledger, target: CaptureTarget): Prom
     }
     result = { commits: recovered, ...(gap ? { gap } : {}) };
   }
+  if (current.head) for (const release of await recentReleases(target.root, current.head)) await recorder.release(release);
   await checkpointCapture(ledger, target);
   return result;
+}
+
+const recentTags = 10;
+/** `v1.2.3`, `1.2.3-beta.1`, or `package@1.2.3`. */
+const versionTag = /^(?:.+[@/-])?v?\d+\.\d+(?:\.\d+)?(?:[-+][\w.-]+)?$/;
+
+/**
+ * The newest version tags in a branch's history. A tag can arrive long after
+ * it was made, so its key decides whether it is new, not its date.
+ */
+async function recentReleases(root: string, head: string): Promise<readonly { readonly version: string; readonly commit: string; readonly at: string }[]> {
+  const format = "--format=%(refname:strip=2)%09%(objectname)%09%(*objectname)%09%(creatordate:iso-strict)";
+  const listed = await tryGit(root, ["for-each-ref", "--merged", head, "--sort=-creatordate", "--count=100", format, "refs/tags"]);
+  return (listed ?? "")
+    .split("\n")
+    .flatMap((line) => {
+      const [version = "", object = "", commit = "", at = ""] = line.split("\t");
+      return versionTag.test(version) && at ? [{ version, commit: commit || object, at }] : [];
+    })
+    .slice(0, recentTags)
+    .reverse();
 }
 
 function checkpointKey(checkout: string): string {

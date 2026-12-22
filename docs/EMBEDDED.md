@@ -66,7 +66,7 @@ const { text } = await buildBriefing(ledger, { files: ["src/upload.ts"], task: "
 - **Knowledge** is what should outlive the work: decisions, constraints,
   lessons, facts, and regressions.
 
-Receipts and knowledge never expire.
+Receipts and knowledge never expire. Neither do releases and gaps.
 
 `consolidateSession` turns activity into receipts without a model. A commit
 closes a unit of work. Edits that are not committed yet are grouped by the part
@@ -155,7 +155,8 @@ it. Use `exclude` for files that must never be recorded.
 ## Gaps
 
 A recorder that was not running cannot know everything. `resumeCapture`
-compares a checkout with the state it saved last. Commits come back from Git.
+compares a checkout with the state it saved last. Commits come back from Git,
+and so do the newest version tags, as releases.
 When uncommitted files changed, the branch was rewritten, or Git no longer has
 the last commit it saw, it records a `gap` activity, and briefings mention it. Edits that were overwritten while nothing
 was recording are gone, and Ledger says so instead of looking complete.
