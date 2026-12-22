@@ -1260,10 +1260,16 @@ describe("recording at the edges", () => {
         return ledger;
       }),
     );
-    for (let round = 0; round < 2; round += 1) for (const ledger of computers) await syncLedger(ledger, localTransport(host));
+    const everyone = async (): Promise<void> => {
+      for (let round = 0; round < 2; round += 1) for (const ledger of computers) await syncLedger(ledger, localTransport(host));
+    };
+    await everyone();
+    // The conversation that only saw the commit goes on. The other one says more about it.
+    await consolidateSession(computers[1]!, { session: "desktop" });
+    await everyone();
     for (const ledger of [host, ...computers]) {
-      const { items } = await ledger.records();
-      expect(items).toMatchObject([{ conflicts: [], fields: { commits: [commit.sha] } }]);
+      expect((await ledger.records({ conflicted: true })).items).toEqual([]);
+      expect((await ledger.records({ inForce: true })).items).toMatchObject([{ conflicts: [], fields: { commits: [commit.sha], request: "Retry uploads" } }]);
     }
   });
 

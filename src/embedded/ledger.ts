@@ -1,6 +1,6 @@
 import { LedgerError } from "../machine.js";
 import { coveragePatternMatches } from "../pathPatterns.js";
-import { canonicalJson, clockAt, compareText, createId, eventId, LedgerClock, parseClock, sha256 } from "./identity.js";
+import { canonicalJson, clockAt, compareEvents, compareText, createId, eventId, LedgerClock, parseClock, sha256 } from "./identity.js";
 import {
   eachEvent,
   ErasureFilter,
@@ -41,7 +41,7 @@ import {
   type LedgerRecord,
   type TruthGraph,
 } from "./project.js";
-import { authoredFields, isConsolidator, withAuthored } from "./receipt.js";
+import { authoredFields, isConsolidator, receiptIds, withAuthored } from "./receipt.js";
 import { redactSecrets } from "./redact.js";
 import { isUnderstood, maxAnswers, maxBlobBytes, maxEventBlobBytes, maxEventBytes, maxParents, maxRecordNumber, parseEventBody } from "./schema.js";
 import {
@@ -97,6 +97,8 @@ export interface LedgerActivityQuery {
   readonly thread?: string;
   readonly session?: string;
   readonly run?: string;
+  /** Activity in this checkout. */
+  readonly worktree?: string;
   readonly text?: string;
   readonly since?: string;
   readonly until?: string;
@@ -394,19 +396,26 @@ export class Ledger {
         if (key) {
           // Another computer may have seen the same fact. It is recorded again for a conversation that had
           // no part in that one, so the conversation finds it among its own activity.
-          const { session } = input.activity.origin;
+          const { session, branch } = input.activity.origin;
           const known = await this.store.named(`key:${key}`);
-          const same = known.find(({ body }) => session === undefined || (body.kind === "activity" && body.activity.origin.session === session));
+          const same = known.find(
+            ({ body }) =>
+              body.kind === "activity" &&
+              (session === undefined || body.activity.origin.session === session) &&
+              // Seeing a commit on another branch is news: that is how it reaches the main one.
+              (!input.activity.commit || branch === undefined || body.activity.origin.branch === branch),
+          );
           if (same) {
             ids[position] = same.id;
             continue;
           }
-          const earlier = keys.get(key);
+          const fact = input.activity.commit ? `${key}\n${branch ?? ""}` : key;
+          const earlier = keys.get(fact);
           if (earlier !== undefined) {
             ids[position] = `@${earlier}`;
             continue;
           }
-          keys.set(key, position);
+          keys.set(fact, position);
         }
         bodies.push({ position, at: input.at, body: { kind: "activity", activity: this.withBlobs(input, blobs) } });
       }
@@ -438,9 +447,25 @@ export class Ledger {
     patch: Partial<LedgerReceiptFields> | Partial<LedgerKnowledgeFields>,
     options: { readonly origin: LedgerOrigin; readonly at?: string },
   ): Promise<LedgerRecord> {
+    return this.update(ref, async () => patch, options);
+  }
+
+  /**
+   * Change a record depending on what it says now. Nothing else is written in
+   * between, so two changes made at once both last. Undefined leaves it as it
+   * is. The function may run again, and it must not write anything itself.
+   */
+  async update(
+    ref: string,
+    change: (record: LedgerRecord) => Promise<Partial<LedgerReceiptFields> | Partial<LedgerKnowledgeFields> | undefined>,
+    options: { readonly origin: LedgerOrigin; readonly at?: string },
+  ): Promise<LedgerRecord> {
     return this.transact(async () => {
       const record = await this.require(ref);
+      const patch = await change(record);
+      if (!patch) return record;
       const open = record.conflicts.filter((conflict) => !(conflict.field in patch)).map((conflict) => conflict.field);
+      if (record.conflicts.length > 0 && isConsolidator(options.origin)) return this.reviseOne(record, patch, options);
       if (open.length > 0) {
         throw new LedgerError("record-conflict", `${record.label} has concurrent edits to ${open.join(", ")}. Choose a value for each.`, {
           record: record.id,
@@ -466,6 +491,16 @@ export class Ledger {
         if (parents.length === heads.length) return this.require(record.id);
       }
     });
+  }
+
+  /** Add what was observed to the latest of several versions, and leave the choice between them open. */
+  private async reviseOne(record: LedgerRecord, patch: object, options: { readonly origin: LedgerOrigin; readonly at?: string }): Promise<LedgerRecord> {
+    const heads = (await Promise.all(record.heads.map((id) => this.store.event(id)))).filter((event) => event !== undefined).sort(compareEvents);
+    const head = heads.at(-1);
+    if (head?.body.kind !== record.kind) return record;
+    const fields = await this.withRealEvidence(this.sanitize({ ...head.body.fields, ...patch, origin: record.fields.origin } as LedgerRecordFields), record.fields);
+    await this.write([{ body: { kind: record.kind, record: record.id, parents: [head.id], fields, by: options.origin } as LedgerEventBody, at: options.at }]);
+    return this.require(record.id);
   }
 
   /** Judge whether a record still holds. An agent can confirm only with evidence a tool observed. */
@@ -534,14 +569,26 @@ export class Ledger {
    * have not arrived yet. A host refuses erasures from clients it does not
    * trust with them, and stops accepting that client's later history, so check
    * first that the host allows it.
+   *
+   * A receipt goes with everything that would bring its words back: the request
+   * and the explanations it was made from, the receipts it absorbed, and the
+   * ones that consolidation would write for the same commits.
    */
-  async erase(erasure: LedgerErasure): Promise<{ readonly events: number; readonly records: readonly string[] }> {
+  async erase(selected: LedgerErasure): Promise<{ readonly events: number; readonly records: readonly string[] }> {
     const result = await this.transact(async () => {
+      const receipts = await this.absorbedWith(selected.records ?? []);
+      const erasure = await this.withSources(selected, receipts);
       const filter = new ErasureFilter();
       filter.add(erasure);
       if (filter.empty) throw new LedgerError("invalid-argument", "Nothing was selected to erase");
       const events = await this.collect(filter);
-      await this.write([{ body: { kind: "erasure", erasure } }], new Map(), events);
+      // What was not committed when its receipt was erased is not work to report on any more.
+      const discards = receipts.flatMap(({ fields: { files = [], commits = [], origin } }): readonly BodyInput[] =>
+        commits.length === 0 && files.length > 0 && origin.session !== undefined
+          ? [{ body: { kind: "activity", activity: { type: "discard", summary: "Erased the receipt of uncommitted work", basis: "observed", origin, files: files.map((path) => ({ path, kind: "modified" })) } } }]
+          : [],
+      );
+      await this.write([{ body: { kind: "erasure", erasure } }, ...discards.filter(({ body }) => !filter.matches({ body }))], new Map(), events);
       const touched = new Set(events.map((event) => eventSubject(event.body)).filter(isRecordId));
       const records: string[] = [];
       for (const id of [...touched].sort()) if (!(await storedRecord(this.store, id))) records.push(id);
@@ -549,6 +596,39 @@ export class Ledger {
     });
     await this.transact(() => this.clearRemoved());
     return result;
+  }
+
+  /** These receipts, with the ones they absorbed and the ones that absorbed them. */
+  private async absorbedWith(ids: readonly string[]): Promise<readonly LedgerReceipt[]> {
+    const found = new Map<string, LedgerReceipt>();
+    for (const queue = [...ids]; queue.length > 0; ) {
+      const id = queue.pop() as string;
+      const record = found.has(id) ? undefined : await storedRecord(this.store, id);
+      if (record?.kind !== "receipt") continue;
+      found.set(id, record);
+      queue.push(...(record.fields.relations ?? []).flatMap((relation) => (relation.type === "absorbs" ? [relation.target] : [])));
+      const others = await this.docs({ scope: "record", all: [`judges:${id}`], limit: maxLimit });
+      queue.push(...others.filter((other) => other.fields.relations?.some((relation) => relation.type === "absorbs" && relation.target === id)).map((other) => other.id));
+    }
+    return [...found.values()];
+  }
+
+  private async withSources(erasure: LedgerErasure, receipts: readonly LedgerReceipt[]): Promise<LedgerErasure> {
+    if (receipts.length === 0) return erasure;
+    const records = new Set(erasure.records);
+    const events = new Set(erasure.events);
+    for (const { id, fields } of receipts) {
+      records.add(id);
+      for (const sha of fields.commits ?? []) {
+        records.add(receiptIds.commit(sha));
+        if (fields.origin.session !== undefined) records.add(receiptIds.committed(fields.origin.session, sha));
+      }
+      for (const { kind, ref } of fields.evidence ?? []) {
+        const type = kind === "activity" ? (await this.activityById(ref))?.activity.type : undefined;
+        if (type === "request" || type === "note") events.add(ref);
+      }
+    }
+    return { ...erasure, records: [...records].slice(0, 2_000), ...(events.size > 0 ? { events: [...events].slice(0, 2_000) } : {}) };
   }
 
   /** @internal Clear what this process removed, once its change is stored. */
@@ -595,7 +675,7 @@ export class Ledger {
 
   /** Receipts for a commit, given its full hash. The ones that hold come first, then the oldest. */
   async recordsForCommit(sha: string): Promise<readonly LedgerReceipt[]> {
-    const records = await this.docs({ scope: "record", all: ["kind:receipt", `commit:${sha}`], order: "oldest", limit: 20 });
+    const records = await this.docs({ scope: "record", all: ["kind:receipt", `commit:${sha}`], order: "oldest", limit: 100 });
     return records
       .filter((record): record is LedgerReceipt => record.kind === "receipt")
       .sort((left, right) => Number(isInForce(right.truth.status)) - Number(isInForce(left.truth.status)) || compareText(left.createdAt, right.createdAt) || compareText(left.id, right.id));
@@ -633,6 +713,7 @@ export class Ledger {
       ...(query.thread ? [`thread:${query.thread}`] : []),
       ...(query.session ? [`session:${query.session}`] : []),
       ...(query.run ? [`run:${query.run}`] : []),
+      ...(query.worktree ? [`worktree:${query.worktree}`] : []),
     ];
     const choices = [
       (query.types ?? []).map((type) => `type:${type}`),
@@ -652,6 +733,21 @@ export class Ledger {
     const event = await this.store.event(id);
     if (event?.body.kind !== "activity") return undefined;
     return { id, at: event.at, clock: event.clock, activity: event.body.activity };
+  }
+
+  /** The recorded activity a receipt was made from, oldest first, as far as it has not expired. */
+  async activityBehind(ref: string): Promise<readonly LedgerActivityRecord[]> {
+    const { fields } = await this.require(ref);
+    const ids = new Set((fields.evidence ?? []).flatMap((item) => (item.kind === "activity" ? [item.ref] : [])));
+    if ("verification" in fields) for (const item of fields.verification ?? []) if (item.activity) ids.add(item.activity);
+    const found = await Promise.all([...ids].map((id) => this.activityById(id)));
+    const commits = "commits" in fields ? await Promise.all((fields.commits ?? []).map((sha) => this.docIds(`commit:${sha}`))) : [];
+    const made = await Promise.all(commits.flat().filter((id) => !ids.has(id)).map((id) => this.activityById(id)));
+    return [...found, ...made].filter((item) => item !== undefined).sort((left, right) => compareText(left.at, right.at) || compareText(left.clock, right.clock));
+  }
+
+  private async docIds(term: string): Promise<readonly string[]> {
+    return (await this.store.find({ scope: "activity", all: [term], limit: 20 })).map((row) => row.id);
   }
 
   /** Rank records against words. Exact names and titles count most, and records in force lead ties. */

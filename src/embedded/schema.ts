@@ -6,7 +6,6 @@ import {
   ledgerEventVersion,
   ledgerKnowledgeTypes,
   ledgerReceiptOutcomes,
-  ledgerRelationTypes,
   ledgerTruthStatuses,
   type LedgerEvent,
   type LedgerEventBody,
@@ -98,7 +97,7 @@ const activity = z.looseObject({
     })
     .optional(),
   commit: z
-    .looseObject({ sha: idText, subject: shortText, parents: list(idText, 64).optional(), reverts: list(idText, 64).optional() })
+    .looseObject({ sha: idText, subject: shortText, parents: list(idText, 64).optional(), reverts: list(idText, 64).optional(), authoredAt: timeText.optional() })
     .optional(),
   pullRequest: z
     .looseObject({
@@ -106,8 +105,10 @@ const activity = z.looseObject({
       number: count.optional(),
       state: z.enum(["open", "merged", "closed"]),
       title: shortText.optional(),
+      branch: shortText.optional(),
     })
     .optional(),
+  explanation: z.lazy(() => explanation).optional(),
   release: z.looseObject({ version: idText, commit: idText.optional(), url: shortText.optional() }).optional(),
   gap: z
     .looseObject({
@@ -121,17 +122,30 @@ const activity = z.looseObject({
 
 const statement = z.looseObject({ text: longText.min(1), basis, evidence: list(idText, 200).optional() });
 const alternative = z.looseObject({ option: longText, reason: longText });
-const relation = z.looseObject({ type: z.enum(ledgerRelationTypes), target: recordText, note: longText.optional() });
+// A kind of link or evidence that a newer version adds must not hide the rest of a receipt from this one.
+const relation = z.looseObject({ type: idText, target: recordText, note: longText.optional() });
+const followUp = z.looseObject({ text: longText.min(1), done: z.boolean().optional() });
 const evidence = z.looseObject({
-  kind: z.enum(["activity", "git", "blob", "url", "record"]),
+  kind: idText,
   ref: shortText.min(1),
   note: shortText.optional(),
+});
+
+const explanation = z.looseObject({
+  title: shortText.min(1).optional(),
+  outcome: z.enum(ledgerReceiptOutcomes).optional(),
+  ...Object.fromEntries(["summary", "why", "decisions", "invariants", "failedApproaches"].map((name) => [name, list(longText.min(1), 100).optional()])),
+  alternatives: list(alternative, 100).optional(),
+  followUps: list(followUp, 100).optional(),
+  relations: list(relation, 100).optional(),
+  basis: z.enum(["authored", "inferred"]).optional(),
 });
 
 const recordBase = {
   title: shortText.min(1),
   areas: list(idText, 200).optional(),
   files: list(pathText, 5_000).optional(),
+  moreFiles: count.optional(),
   symbols: list(shortText).optional(),
   docs: list(pathText).optional(),
   tags: list(idText, 200).optional(),
@@ -150,7 +164,7 @@ const receiptFields = z.looseObject({
   alternatives: list(alternative, 200).optional(),
   invariants: list(statement, 200).optional(),
   failedApproaches: list(statement, 200).optional(),
-  followUps: list(z.looseObject({ text: longText.min(1), done: z.boolean().optional() }), 200).optional(),
+  followUps: list(followUp, 200).optional(),
   verification: list(
     z.looseObject({
       command: longText.min(1),

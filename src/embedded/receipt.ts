@@ -1,4 +1,4 @@
-import { canonicalJson, compareText } from "./identity.js";
+import { canonicalJson, compareText, stableId } from "./identity.js";
 import type { LedgerOrigin, LedgerReceiptFields, LedgerRecordFields, LedgerStatement, LedgerVerificationResult } from "./model.js";
 
 /** Who revises receipts when consolidation does. */
@@ -8,10 +8,25 @@ export function isConsolidator({ actor }: LedgerOrigin): boolean {
   return actor.kind === consolidator.actor.kind && actor.name === consolidator.actor.name;
 }
 
+/** Computers that derive a receipt from the same work give it the same id. */
+export const receiptIds = {
+  /** A commit whose edits nobody recorded. */
+  commit: (sha: string): string => stableId("rcp", ["commit", sha]),
+  /** What a conversation did for a commit. */
+  committed: (session: string, sha: string): string => stableId("rcp", ["session", session, "commit", sha]),
+  /** What a conversation has not committed, or only explained, from the first thing it did for it. */
+  open: (session: string, activity: string): string => stableId("rcp", ["session", session, "activity", activity]),
+};
+
 /** What consolidation works out from activity, and works out again when there is more. */
-const derivedFields = ["title", "outcome", "request", "areas", "files", "symbols"] as const;
+const derivedFields = ["title", "outcome", "request", "areas", "files", "moreFiles", "symbols"] as const;
 /** Lists it only adds to. */
 const growingFields = ["commits", "pullRequests", "relations"] as const;
+
+/** Whether this is a list that consolidation and people both add to. */
+export function isSharedList(name: string): boolean {
+  return growingFields.some((field) => field === name);
+}
 
 /** Whether consolidation fills this field in, until someone else writes it. */
 export function isObservedField(name: string): boolean {
