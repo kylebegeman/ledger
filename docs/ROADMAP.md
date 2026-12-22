@@ -332,6 +332,16 @@ Kore adopted Ledger with hooks on 0.7.0 (backlog B007) and has moved to each
 release since. A second live Kore session passed the last capture acceptance
 check (backlog B010).
 
+## Phase 12: Embedded And Connected Ledgers
+
+Status: built for 0.9.6 under decision D010, with Loom as the first host. An
+embedded Ledger records activity, consolidates it into receipts, syncs between
+computers, and briefs agents, without a repository or a service. The Markdown
+workflow is unchanged.
+
+Not planned: a hosted service, network transport, or accounts in this package.
+Those belong to the host application.
+
 ## Long-Term Product Direction
 
 Ledger should remain:

@@ -29,6 +29,22 @@
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
     },
+    "./engine": {
+      "types": "./dist/embedded/entry/engine.d.ts",
+      "import": "./dist/embedded/entry/engine.js"
+    },
+    "./capture": {
+      "types": "./dist/embedded/entry/capture.d.ts",
+      "import": "./dist/embedded/entry/capture.js"
+    },
+    "./sync": {
+      "types": "./dist/embedded/entry/sync.d.ts",
+      "import": "./dist/embedded/entry/sync.js"
+    },
+    "./context": {
+      "types": "./dist/embedded/entry/context.d.ts",
+      "import": "./dist/embedded/entry/context.js"
+    },
     "./unstable": {
       "types": "./dist/unstable.d.ts",
       "import": "./dist/unstable.js"

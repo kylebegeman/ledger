@@ -36,6 +36,11 @@ before importing them. The unstable entrypoint can change between minor
 versions while Ledger is pre-1.0. Promote a helper to the package root only when it is useful outside the
 repo and has focused tests that describe the expected contract.
 
+Applications that record history themselves use four more entry points:
+`@kylebegeman/ledger/engine`, `/capture`, `/sync`, and `/context`. They load no
+assets and can be bundled into a host. [EMBEDDED.md](EMBEDDED.md) describes
+them.
+
 ## Stable Surface
 
 The package root should stay focused on:

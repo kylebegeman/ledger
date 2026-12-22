@@ -389,6 +389,24 @@ above. Retrieval and check commands accept `--json` for structured results.
   `@kylebegeman/ledger`. The [API guide](./docs/API.md) covers the typed client
   and stability rules.
 
+## Inside your own application
+
+Applications that host projects can embed Ledger instead of installing it in
+each repository. An embedded Ledger records activity in one local file, turns
+it into receipts without calling a model, syncs between computers, and briefs
+agents before they start:
+
+```ts
+import { openLedger, openSqliteStore } from "@kylebegeman/ledger/engine";
+import { buildBriefing } from "@kylebegeman/ledger/context";
+
+const ledger = await openLedger({ store: openSqliteStore({ path: "history.sqlite" }) });
+const { text } = await buildBriefing(ledger, { task: "Resume uploads", files: ["src/upload.ts"] });
+```
+
+[Embedded Ledger](./docs/EMBEDDED.md) covers capture, sync, erasure, and what the
+history can and cannot promise.
+
 ## Documentation
 
 | Start here | Go deeper |
@@ -398,6 +416,7 @@ above. Retrieval and check commands accept `--json` for structured results.
 | [Schema](./docs/SCHEMA.md): records and configuration | [Docs relationship](./docs/DOCS_RELATIONSHIP.md): what stays in `docs/` |
 | [Publishing](./docs/PUBLISHING.md): reader, changelog, and feed | [Security](./SECURITY.md): reporting issues and server exposure |
 | [Contributing](./CONTRIBUTING.md): development and visual assets | [Roadmap](./docs/ROADMAP.md): planned work |
+| [Embedded Ledger](./docs/EMBEDDED.md): history inside your application | |
 
 Change entries, decisions, backlog items, product notes, releases, and session
 records all live in `.ledger/`. Commit those sources with your code;
