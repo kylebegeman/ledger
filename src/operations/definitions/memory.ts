@@ -72,8 +72,8 @@ through @kylebegeman/ledger/engine.`,
   format: (data) =>
     [
       `Ledger ${data.ledger} (${data.store}, ${data.stats.bytes} bytes)`,
-      `${data.stats.records} ${plural(data.stats.records, "record", "records")}, ${data.stats.activity} ${plural(data.stats.activity, "activity", "activities")}, ${Object.keys(data.vector).length} ${plural(Object.keys(data.vector).length, "computer", "computers")}`,
-      `Conflicts: ${data.conflicts}. Gaps: ${data.gaps}. Expired: ${data.withheld.expired}. Erased: ${data.withheld.erased}.`,
+      `${data.stats.records} ${plural(data.stats.records, "record", "records")}, ${data.stats.activity} ${plural(data.stats.activity, "activity", "activities")}, ${data.computers.length} ${plural(data.computers.length, "computer", "computers")}`,
+      `Conflicts: ${data.conflicts}. Gaps: ${data.gaps}. Erased: ${data.stats.erased}.${data.expiredBefore ? ` Activity before ${data.expiredBefore.slice(0, 10)} has expired.` : ""}`,
     ].join("\n"),
 });
 
@@ -230,7 +230,7 @@ or removable drive; a missing one is created as a copy.`,
     return { data, exitCode: data.complete ? 0 : 1 };
   },
   format: (data) => {
-    const problems = data.gaps.length + data.rejected.length + data.divergences.length;
+    const problems = data.rejected.length;
     return `Received ${data.pulled}, sent ${data.pushed}.${problems > 0 ? ` ${problems} ${plural(problems, "problem", "problems")} left history out; see --json.` : ""}`;
   },
 });

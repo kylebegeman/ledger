@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { LedgerError } from "../machine.js";
-import { hashEvent, parseClock } from "./identity.js";
+import { eventId, parseClock } from "./identity.js";
 import {
   ledgerActivityTypes,
   ledgerEventVersion,
@@ -8,14 +8,12 @@ import {
   ledgerReceiptOutcomes,
   ledgerRelationTypes,
   ledgerTruthStatuses,
-  shortHashLength,
   type LedgerEvent,
   type LedgerEventBody,
-  type LedgerWithheldRange,
 } from "./model.js";
 
 /** Most concurrent revisions one revision can merge. */
-export const maxParents = 64;
+export const maxParents = 1_000;
 /** Most earlier judgments one judgment can answer. */
 export const maxAnswers = 200;
 /** Highest record number anyone may hand out. */
@@ -38,7 +36,9 @@ const idText = z.string().min(1).max(200);
 const hashText = z.string().regex(/^[0-9a-f]{64}$/);
 const timeText = z.string().max(40).refine((value) => Number.isFinite(Date.parse(value)), "expected an ISO date");
 const recordText = z.string().regex(/^(rcp|knw)_[0-9a-z]{26}$/);
-const replicaText = z.string().regex(/^rep_[0-9a-z]{26}$/);
+// An id says what kind of record it names, so nobody can turn a receipt into something else.
+const receiptText = z.string().regex(/^rcp_[0-9a-z]{26}$/);
+const knowledgeText = z.string().regex(/^knw_[0-9a-z]{26}$/);
 const list = <T extends z.ZodType>(item: T, max = 2_000) => z.array(item).max(max);
 
 const basis = z.enum(["observed", "authored", "inferred"]);
@@ -178,14 +178,13 @@ const knowledgeFields = z.looseObject({
 });
 
 const eventRef = z.string().regex(/^evt_[0-9a-z]{26}$/);
-const linkText = z.string().regex(/^[0-9a-f]{12}$/);
 const parents = list(eventRef, maxParents);
 const answers = list(eventRef, maxAnswers).optional();
 
 const eventBody = z.discriminatedUnion("kind", [
   z.looseObject({ kind: z.literal("activity"), activity }),
-  z.looseObject({ kind: z.literal("receipt"), record: recordText, parents, fields: receiptFields, by: origin.optional(), answers }),
-  z.looseObject({ kind: z.literal("knowledge"), record: recordText, parents, fields: knowledgeFields, by: origin.optional(), answers }),
+  z.looseObject({ kind: z.literal("receipt"), record: receiptText, parents, fields: receiptFields, by: origin.optional(), answers }),
+  z.looseObject({ kind: z.literal("knowledge"), record: knowledgeText, parents, fields: knowledgeFields, by: origin.optional(), answers }),
   z.looseObject({
     kind: z.literal("assessment"),
     assessment: z.looseObject({
@@ -216,6 +215,7 @@ const eventBody = z.discriminatedUnion("kind", [
       threads: list(idText).optional(),
       sessions: list(idText).optional(),
       activityPaths: list(pathText.max(500), 200).optional(),
+      events: list(eventRef).optional(),
       reason: longText.min(1),
     }),
   }),
@@ -228,24 +228,6 @@ const eventEnvelope = z.strictObject({
   at: timeText,
   // Checked separately: a kind this version does not know is still stored and passed on.
   body: z.looseObject({ kind: z.string().min(1).max(40) }),
-  salt: z.string().regex(/^[0-9a-f]{32}$/),
-  hash: hashText,
-  replica: replicaText,
-  seq: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
-  prev: linkText.optional(),
-});
-
-/** Longest range a page or store row holds. Longer ones are split. */
-export const maxRangeEvents = 1_000;
-
-const withheldRange = z.strictObject({
-  replica: replicaText,
-  first: z.number().int().positive(),
-  last: z.number().int().positive(),
-  reason: z.enum(["erased", "expired", "moved"]),
-  from: z.union([z.literal(""), linkText]),
-  hashes: z.string().max(maxRangeEvents * shortHashLength).regex(/^[0-9a-f]*$/),
-  ids: z.array(eventRef).max(maxRangeEvents).optional(),
 });
 
 /** Check a body this replica is about to write. */
@@ -269,40 +251,30 @@ export function isUnderstood(body: LedgerEventBody): boolean {
   return known;
 }
 
-/** Check an event from another replica: its envelope, its clock, its size, and its hash. */
+/** Deepest nesting an event may have. Nothing Ledger writes comes near it, and some readers have limits of their own. */
+const maxDepth = 40;
+
+/** Check an event from another replica: its envelope, its clock, its size, and that its id is its own. */
 export function parseEvent(input: unknown): LedgerEvent {
+  if (isDeeperThan(input, maxDepth)) throw new LedgerError("resource-limit-exceeded", "Ledger event is nested too deeply");
   const result = eventEnvelope.safeParse(input);
   if (!result.success) {
     throw new LedgerError("invalid-argument", `Invalid Ledger event: ${firstIssue(result.error)}`);
   }
   const event = result.data as unknown as LedgerEvent;
-  if (parseClock(event.clock)?.id !== event.id) {
-    throw new LedgerError("invalid-argument", "Invalid Ledger event: its clock belongs to another event");
-  }
-  if ((event.prev === undefined) !== (event.seq === 1)) {
-    throw new LedgerError("invalid-argument", "Invalid Ledger event: it does not name the event before it");
-  }
+  if (!parseClock(event.clock)?.random) throw new LedgerError("invalid-argument", "Invalid Ledger event: clock is not a full clock");
   if (Buffer.byteLength(JSON.stringify(event)) > maxEventBytes * 2) {
     throw new LedgerError("resource-limit-exceeded", `Ledger event exceeds ${maxEventBytes * 2} bytes`);
   }
-  if (hashEvent(event) !== event.hash) {
-    throw new LedgerError("integrity-baseline-invalid", `Ledger event ${event.id} does not match its hash`);
+  if (eventId(event) !== event.id) {
+    throw new LedgerError("integrity-baseline-invalid", `Ledger event ${event.id} does not match its id`);
   }
   return event;
 }
 
-export function parseWithheldRange(input: unknown): LedgerWithheldRange {
-  const result = withheldRange.safeParse(input);
-  const count = result.success ? result.data.last - result.data.first + 1 : 0;
-  if (
-    !result.success ||
-    result.data.hashes.length !== count * shortHashLength ||
-    (result.data.from === "") !== (result.data.first === 1) ||
-    (result.data.reason === "erased" ? result.data.ids?.length !== count : result.data.ids !== undefined)
-  ) {
-    throw new LedgerError("invalid-argument", "Invalid Ledger withheld range");
-  }
-  return result.data;
+function isDeeperThan(value: unknown, levels: number): boolean {
+  if (value === null || typeof value !== "object") return false;
+  return levels === 0 || Object.values(value).some((item) => isDeeperThan(item, levels - 1));
 }
 
 function firstIssue(error: z.ZodError): string {

@@ -1,5 +1,5 @@
 import { isCoveragePattern } from "../pathPatterns.js";
-import { canonicalJson, compareText } from "./identity.js";
+import { canonicalJson, compareEvents, compareText } from "./identity.js";
 import {
   type LedgerAssessment,
   type LedgerEvent,
@@ -75,7 +75,7 @@ export interface FoldedRecord {
   readonly revisions: number;
   readonly heads: readonly string[];
   readonly conflicts: readonly LedgerFieldConflict[];
-  readonly number?: { readonly value: number; readonly clock: string };
+  readonly number?: number;
   readonly assessments: readonly { readonly assessment: LedgerAssessment; readonly event: string; readonly clock: string; readonly at: string }[];
   /** Each current relation with the revision that first declared it. */
   readonly relations: readonly {
@@ -97,18 +97,16 @@ function isRevision(event: LedgerEvent): event is RevisionEvent {
 
 /** Fold every event about one record. The result depends only on the set of events. */
 export function foldRecord(id: string, events: readonly LedgerEvent[]): FoldedRecord | undefined {
-  const ordered = [...events].sort((left, right) => compareText(left.clock, right.clock));
-  const first = ordered.find(isRevision);
-  if (!first) return undefined;
-  const kind = first.body.kind;
+  const ordered = [...events].sort(compareEvents);
+  const kind: LedgerRecordKind = id.startsWith("rcp_") ? "receipt" : "knowledge";
   const revisions = ordered.filter((event): event is RevisionEvent => isRevision(event) && event.body.kind === kind);
+  const [first] = revisions;
+  if (!first) return undefined;
   const replaced = new Set(revisions.flatMap((event) => event.body.parents));
   const heads = revisions.filter((event) => !replaced.has(event.id));
   const merged = mergeHeads(revisions, heads);
   const latest = revisions.at(-1) as RevisionEvent;
-  const numbers = ordered.flatMap((event) =>
-    event.body.kind === "number" ? [{ value: event.body.number, clock: event.clock }] : [],
-  );
+  const [number] = ordered.flatMap((event) => (event.body.kind === "number" ? [event.body.number] : []));
   const relations = (merged.fields.relations ?? []).map((relation) => {
     const key = `${relation.type}\n${relation.target}`;
     const declared =
@@ -128,7 +126,7 @@ export function foldRecord(id: string, events: readonly LedgerEvent[]): FoldedRe
     revisions: revisions.length,
     heads: heads.map((event) => event.id),
     conflicts: merged.conflicts,
-    ...(numbers[0] ? { number: numbers[0] } : {}),
+    ...(number === undefined ? {} : { number }),
     assessments: ordered.flatMap((event) =>
       event.body.kind === "assessment" ? [{ assessment: event.body.assessment, event: event.id, clock: event.clock, at: event.at }] : [],
     ),
@@ -147,9 +145,16 @@ const settledFields: Readonly<Record<string, (values: readonly unknown[], revisi
   completedAt: (values) => [...(values as readonly string[])].sort().at(-1),
 };
 
-interface Side {
-  readonly fields: LedgerRecordFields;
-  readonly event: RevisionEvent;
+const outcomeOrder: readonly unknown[] = ["attempted", "completed", "landed", "abandoned"];
+
+/**
+ * Two computers can each consolidate one conversation. What Ledger wrote there
+ * gives way to what a person or an agent wrote, and between two of its own
+ * values the work that got further counts, or the later title.
+ */
+function isOwnWriting({ body }: RevisionEvent): boolean {
+  if (body.by) return body.by.actor.kind === "tool" && body.by.actor.name === "ledger";
+  return body.parents.length === 0 && "draftTitle" in body.fields && body.fields.draftTitle === true;
 }
 
 function mergeHeads(
@@ -159,42 +164,52 @@ function mergeHeads(
   const [firstHead, ...others] = heads;
   if (!firstHead) return { fields: (revisions.at(-1) as RevisionEvent).body.fields, conflicts: [] };
   if (others.length === 0) return { fields: firstHead.body.fields, conflicts: [] };
-  const base = (commonAncestor(revisions, heads)?.body.fields ?? {}) as Record<string, unknown>;
-  const sides: readonly Side[] = heads.map((event) => ({ fields: event.body.fields, event }));
-  const names = new Set(sides.flatMap((side) => Object.keys(side.fields)).concat(Object.keys(base)));
+  const valueIn = (event: RevisionEvent | undefined, name: string): unknown => (event?.body.fields as unknown as Record<string, unknown> | undefined)?.[name];
+  const base = commonAncestor(revisions, heads);
+  const names = new Set([...heads, ...(base ? [base] : [])].flatMap((event) => Object.keys(event.body.fields)));
   const fields: Record<string, unknown> = {};
   const conflicts: LedgerFieldConflict[] = [];
   for (const name of [...names].sort()) {
+    const original = valueIn(base, name);
     const settle = settledFields[name];
     if (settle) {
-      const present = [base[name], ...sides.map((side) => (side.fields as unknown as Record<string, unknown>)[name])].filter((value) => value !== undefined);
+      const present = [original, ...heads.map((head) => valueIn(head, name))].filter((value) => value !== undefined);
       if (present.length > 0) fields[name] = settle(present, revisions);
       continue;
     }
-    const values = sides.map((side) => ({ value: (side.fields as unknown as Record<string, unknown>)[name], event: side.event }));
-    const changed = values.filter((item) => !same(item.value, base[name]));
-    const distinct = changed.filter((item, index) => changed.findIndex((other) => same(other.value, item.value)) === index);
+    const changed = heads.filter((head) => !same(valueIn(head, name), original));
+    const written = changed.filter((head) => !isOwnWriting(head));
+    // Latest first, each value once.
+    const choices = new Map<string, RevisionEvent>();
+    for (const head of [...(written.length > 0 ? written : changed)].sort((left, right) => compareEvents(right, left))) {
+      const value = valueIn(head, name);
+      const key = value === undefined ? "" : canonicalJson(value);
+      if (!choices.has(key)) choices.set(key, head);
+    }
+    const distinct = [...choices.values()];
+    const lists = changed.map((head) => valueIn(head, name));
     if (distinct.length === 0) {
-      fields[name] = base[name];
-    } else if (distinct.length === 1) {
-      fields[name] = distinct[0]?.value;
-    } else if (distinct.every((item) => item.value === undefined || Array.isArray(item.value))) {
-      fields[name] = mergeLists(base[name] as readonly unknown[] | undefined, distinct.map((item) => item.value as readonly unknown[] | undefined));
+      fields[name] = original;
+    } else if (lists.every((value) => same(value, lists[0]))) {
+      fields[name] = lists[0];
+    } else if (lists.every((value) => value === undefined || Array.isArray(value))) {
+      fields[name] = mergeLists(original as readonly unknown[] | undefined, [...changed].sort(compareEvents).map((head) => valueIn(head, name) as readonly unknown[] | undefined));
     } else {
+      fields[name] = valueIn(distinct[0], name);
+      if (written.length === 0) {
+        if (name === "outcome") fields[name] = distinct.map((head) => valueIn(head, name)).sort((left, right) => outcomeOrder.indexOf(right) - outcomeOrder.indexOf(left))[0];
+        continue;
+      }
       // Counts and the draft marker follow the observed work and are not a disagreement.
-      const latestFirst = [...changed].sort((left, right) => compareText(right.event.clock, left.event.clock));
-      fields[name] = latestFirst[0]?.value;
-      if (name === "activity" || name === "draftTitle") continue;
+      if (distinct.length === 1 || name === "activity" || name === "draftTitle") continue;
       conflicts.push({
         field: name,
-        values: latestFirst
-          .filter((item, index) => latestFirst.findIndex((other) => same(other.value, item.value)) === index)
-          .map((item) => ({
-            value: item.value ?? null,
-            event: item.event.id,
-            at: item.event.at,
-            origin: item.event.body.by ?? item.event.body.fields.origin,
-          })),
+        values: distinct.slice(0, maxShownValues).map((head) => ({
+          value: valueIn(head, name) ?? null,
+          event: head.id,
+          at: head.at,
+          origin: head.body.by ?? head.body.fields.origin,
+        })),
       });
     }
   }
@@ -203,6 +218,9 @@ function mergeHeads(
     conflicts,
   };
 }
+
+/** More competing values than anyone would read through. */
+const maxShownValues = 20;
 
 /** Three-way list merge: keep what every side kept, plus everything any side added. */
 function mergeLists(base: readonly unknown[] | undefined, sides: readonly (readonly unknown[] | undefined)[]): readonly unknown[] {
@@ -236,21 +254,43 @@ function same(left: unknown, right: unknown): boolean {
   return canonicalJson(left) === canonicalJson(right);
 }
 
-/** The latest revision that every head descends from. */
+/**
+ * The latest revision that every head descends from. Each revision collects
+ * which heads reach it, so the work grows with revisions times heads over 32,
+ * and not with every path between them.
+ */
 function commonAncestor(revisions: readonly RevisionEvent[], heads: readonly RevisionEvent[]): RevisionEvent | undefined {
+  const width = Math.ceil(heads.length / 32);
   const byId = new Map(revisions.map((event) => [event.id, event]));
-  const ancestors = heads.map((head) => {
-    const seen = new Set<string>();
-    const queue = [...head.body.parents];
-    while (queue.length > 0) {
-      const id = queue.pop() as string;
-      if (seen.has(id)) continue;
-      seen.add(id);
-      queue.push(...(byId.get(id)?.body.parents ?? []));
+  const reached = new Map<string, Uint32Array>();
+  const waiting = new Map<string, number>();
+  for (const { body } of revisions) for (const parent of new Set(body.parents)) waiting.set(parent, (waiting.get(parent) ?? 0) + 1);
+  const ready = [...heads];
+  for (const [index, head] of heads.entries()) {
+    const bits = new Uint32Array(width);
+    bits[index >> 5] = 1 << (index & 31);
+    reached.set(head.id, bits);
+  }
+  // An id is a hash of its parents' ids, so there are no circles and every revision gets its turn.
+  for (let event = ready.pop(); event !== undefined; event = ready.pop()) {
+    const own = reached.get(event.id) as Uint32Array;
+    for (const id of new Set(event.body.parents)) {
+      const parent = byId.get(id);
+      if (!parent) continue;
+      const bits = reached.get(id) ?? new Uint32Array(width);
+      for (let word = 0; word < width; word += 1) (bits[word] as number) |= own[word] as number;
+      reached.set(id, bits);
+      const left = (waiting.get(id) as number) - 1;
+      waiting.set(id, left);
+      if (left === 0) ready.push(parent);
     }
-    return seen;
+  }
+  const all = new Uint32Array(width);
+  for (let index = 0; index < heads.length; index += 1) (all[index >> 5] as number) |= 1 << (index & 31);
+  return [...revisions].reverse().find((event) => {
+    const bits = reached.get(event.id);
+    return bits !== undefined && bits.every((word, index) => word === all[index]);
   });
-  return [...revisions].reverse().find((event) => ancestors.every((seen) => seen.has(event.id)));
 }
 
 const relationStatus: Partial<Record<LedgerRelation["type"], LedgerTruthStatus>> = {
@@ -430,23 +470,15 @@ export function isInForce(status: LedgerTruthStatus): boolean {
 
 const labelPrefix: Readonly<Record<LedgerRecordKind, string>> = { receipt: "R", knowledge: "K" };
 
-export function numberTerm(kind: LedgerRecordKind, number: number): string {
-  return `number:${labelPrefix[kind]}${number}`;
-}
-
 /**
- * Two computers can both hand out one number while offline. The earliest claim
+ * Two computers can both hand out one number while offline. The first claim
  * keeps it and later ones show a suffix, so a label never becomes ambiguous.
  */
-export function recordLabel(record: FoldedRecord, claims: readonly FoldedRecord[]): string {
+export function recordLabel(record: FoldedRecord, holder: string | undefined): string {
   const suffix = record.id.slice(-4);
-  if (!record.number) return `${labelPrefix[record.kind]}-${suffix}`;
-  const { value, clock } = record.number;
-  const label = `${labelPrefix[record.kind]}${value}`;
-  const earlier = claims.some(
-    (other) => other.id !== record.id && other.kind === record.kind && other.number?.value === value && other.number.clock < clock,
-  );
-  return earlier ? `${label}-${suffix}` : label;
+  const prefix = labelPrefix[record.kind];
+  if (record.number === undefined) return `${prefix}-${suffix}`;
+  return holder === record.id ? `${prefix}${record.number}` : `${prefix}${record.number}-${suffix}`;
 }
 
 export function toRecord(record: FoldedRecord, truth: LedgerTruth, label: string): LedgerRecord {
@@ -454,7 +486,7 @@ export function toRecord(record: FoldedRecord, truth: LedgerTruth, label: string
     id: record.id,
     kind: record.kind,
     label,
-    ...(record.number ? { number: record.number.value } : {}),
+    ...(record.number === undefined ? {} : { number: record.number }),
     createdAt: record.createdAt,
     updatedAt: record.updatedAt,
     clock: record.clock,
@@ -475,7 +507,7 @@ export function recordIndexRow(record: LedgerRecord): LedgerIndexRow {
     `status:${record.truth.status}`,
     ...(isInForce(record.truth.status) ? ["in-force"] : []),
     ...(record.conflicts.length > 0 ? ["conflict"] : []),
-    record.number === undefined ? "unnumbered" : numberTerm(record.kind, record.number),
+    ...(record.number === undefined ? ["unnumbered"] : []),
     `label:${record.label.toLowerCase()}`,
     ...(fields.areas ?? []).map((area) => `area:${area}`),
     ...(fields.symbols ?? []).map((symbol) => `symbol:${symbol}`),

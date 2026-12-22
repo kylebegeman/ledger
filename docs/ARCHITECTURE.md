@@ -892,11 +892,13 @@ YAML parser.
 
 - `model.ts` defines events and records, `schema.ts` checks events from other
   replicas, and `identity.ts` holds ids, canonical hashing, and the hybrid
-  logical clock. An event is content with a permanent id and hash, plus a place:
-  a log, a sequence number, and a link to the place before. Links cover short
-  hashes only, so a log can still be checked after content was erased.
+  logical clock. An event's id is a hash of its content, and a history is the
+  set of its events. Where a copy keeps an event says nothing about it.
 - `store.ts` is the storage contract. `memoryStore.ts`, `fileStore.ts`, and
-  `sqliteStore.ts` implement it, and one test suite runs against all three.
+  `sqliteStore.ts` implement it, and one test suite runs against all three. A
+  store files each event under names, so lookups never read the others, and
+  keeps a running sum for each part of the history: activity by day, everything
+  else and erased ids by the first character of the id.
 - `project.ts` folds a record's events into its current fields, conflicts, and
   truth status. `indexing.ts` computes the index rows a batch changes, and can
   rebuild the whole index. Both depend only on the set of events. A randomized
@@ -904,11 +906,15 @@ YAML parser.
   compares the incremental index with a rebuilt one. `LEDGER_SEEDS=1000-2000`
   makes it search longer.
 - `ledger.ts` is the engine: writes, queries, erasure, and one writer at a time.
-- `exchange.ts` reads and applies sync pages. `synchronize.ts` adds the client
-  loop, the host, replica repair, and bundles.
+- `exchange.ts` reads and applies sync pages, and compares sums. Positions in a
+  store tell a sync what is new, and are only a shortcut: equal sums decide that
+  it is done. `synchronize.ts` adds the client loop, the host, and bundles.
 - `recorder.ts`, `policy.ts`, `redact.ts`, `consolidate.ts`, and
   `gitHistory.ts` are capture. `briefing.ts` answers questions, `retention.ts`
-  limits size, and `repository.ts` converts to and from Markdown records.
+  limits size, and `repository.ts` converts to and from Markdown records. A copy
+  remembers expired activity as one clock, the horizon, instead of event by
+  event. `CONSOLIDATE_SEEDS=1-2000` searches longer for computers that disagree
+  about receipts.
 
 `entry/` holds the five public entry points. `ledger memory` is a thin set of
 operations over them with `workspace: "none"`, which keeps commands that take

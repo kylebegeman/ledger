@@ -14,5 +14,5 @@ export { maintainLedger, type LedgerMaintenanceReport, type LedgerRetention, typ
 export { MemoryLedgerStore } from "../memoryStore.js";
 export { openFileStore, type FileLedgerStoreOptions } from "../fileStore.js";
 export { openSqliteStore, type SqliteLedgerStoreOptions } from "../sqliteStore.js";
-export { eventBlobs, eventSubject, mergeRanges } from "../store.js";
+export { addId, blobName, childName, emptySum, entryPart, eventBlobs, eventNames, eventSubject, parseSum, sumText } from "../store.js";
 export type * from "../store.js";

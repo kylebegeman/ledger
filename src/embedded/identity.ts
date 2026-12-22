@@ -1,11 +1,11 @@
 import { createHash, randomBytes } from "node:crypto";
 import { LedgerError } from "../machine.js";
-import { shortHash, type LedgerEvent } from "./model.js";
+import type { LedgerEvent } from "./model.js";
 
 const alphabet = "0123456789abcdefghjkmnpqrstvwxyz";
 const idLength = 26;
 
-export type LedgerIdPrefix = "led" | "rep" | "evt" | "rcp" | "knw";
+export type LedgerIdPrefix = "led" | "rep" | "rcp" | "knw";
 
 /** A globally unique id that sorts by creation time. */
 export function createId(prefix: LedgerIdPrefix, now = Date.now()): string {
@@ -58,23 +58,18 @@ export function canonicalJson(value: unknown): string {
   return `{${keys.map((key) => `${JSON.stringify(key)}:${canonicalJson(record[key])}`).join(",")}}`;
 }
 
-export function createSalt(): string {
-  return randomBytes(16).toString("hex");
-}
-
 export function sha256(content: string | Uint8Array): string {
   return createHash("sha256").update(content).digest("hex");
 }
 
-/** Hash of what an event says. Its place in a log is not part of it. */
-export function hashEvent(event: Pick<LedgerEvent, "v" | "id" | "clock" | "at" | "body" | "salt">): string {
-  const { v, id, clock, at, body, salt } = event;
-  return sha256(canonicalJson({ v, id, clock, at, body, salt }));
-}
-
-/** Chain a place in a log to the one before it. Only short hashes go in, so it works for removed events. */
-export function linkAfter(prev: string | undefined, hash: string): string {
-  return shortHash(sha256(`${prev ?? ""}:${shortHash(hash)}`));
+/**
+ * An event's id is a hash of everything it says. So two events never share an
+ * id, a changed event is a different one, and copies on two computers are
+ * recognized wherever they came from.
+ */
+export function eventId(event: Omit<LedgerEvent, "id">): string {
+  const { v, clock, at, body } = event;
+  return `evt_${base32(createHash("sha256").update(canonicalJson({ v, clock, at, body })).digest()).slice(0, idLength)}`;
 }
 
 /** How far ahead of this computer a clock may pull the local one. */
@@ -84,9 +79,11 @@ const maxOwnDriftMs = 60 * 60_000;
 const maxCounter = 0xffff;
 
 /**
- * A hybrid logical clock: wall time, a counter, and the event's own id. It
- * moves past every event it has seen, so an edit made after reading another
- * one sorts later, even when two computers' clocks differ.
+ * A hybrid logical clock: wall time, a counter, and a random end. It moves past
+ * every event it has seen, so an edit made after reading another one sorts
+ * later, even when two computers' clocks differ. The random end keeps two
+ * clocks from being equal. It also goes into the event's id and leaves with the
+ * content, so nobody can guess what an erased event said and check the guess.
  */
 export class LedgerClock {
   private wall = 0;
@@ -101,7 +98,7 @@ export class LedgerClock {
     if (parsed && parsed.wall <= now() + maxOwnDriftMs) ({ wall: this.wall, counter: this.counter } = parsed);
   }
 
-  tick(id: string): string {
+  tick(): string {
     const now = Math.floor(this.now());
     if (now > this.wall) {
       this.wall = now;
@@ -112,7 +109,7 @@ export class LedgerClock {
       this.wall += 1;
       this.counter = 0;
     }
-    return `${this.current()}-${id.slice(4)}`;
+    return `${this.current()}-${base32(randomBytes(17)).slice(0, idLength)}`;
   }
 
   /** The latest time handed out or seen. */
@@ -132,11 +129,11 @@ export class LedgerClock {
   }
 }
 
-/** Read a clock. An event's clock also ends with the event's id, without its prefix. */
-export function parseClock(clock: string): { readonly wall: number; readonly counter: number; readonly id?: string } | undefined {
+/** Read a clock, with or without its random end. */
+export function parseClock(clock: string): { readonly wall: number; readonly counter: number; readonly random?: string } | undefined {
   const match = /^(\d{15})-([0-9a-f]{4})(?:-([0-9a-z]{26}))?$/.exec(clock);
   if (!match) return undefined;
-  return { wall: Number(match[1]), counter: Number.parseInt(match[2] as string, 16), ...(match[3] ? { id: `evt_${match[3]}` } : {}) };
+  return { wall: Number(match[1]), counter: Number.parseInt(match[2] as string, 16), ...(match[3] ? { random: match[3] } : {}) };
 }
 
 /** The smallest clock at or after a moment, for time range queries. */
@@ -146,4 +143,9 @@ export function clockAt(time: number): string {
 
 export function compareText(left: string, right: string): number {
   return left < right ? -1 : left > right ? 1 : 0;
+}
+
+/** The one order every replica puts events in. Ids settle clocks that someone made equal. */
+export function compareEvents(left: Pick<LedgerEvent, "clock" | "id">, right: Pick<LedgerEvent, "clock" | "id">): number {
+  return compareText(left.clock, right.clock) || compareText(left.id, right.id);
 }

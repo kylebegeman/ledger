@@ -19,7 +19,6 @@ export type LedgerErrorCode =
   | "release-exists"
   | "render-validation-failed"
   | "confirmation-needs-evidence"
-  | "history-diverged"
   | "history-erased"
   | "record-conflict"
   | "store-conflict"

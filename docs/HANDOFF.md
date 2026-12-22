@@ -26,8 +26,11 @@ remaining product work.
 - Embedded engine: `src/embedded/`, documented in `docs/EMBEDDED.md`. Its event
   format is meant to last, because histories written by 0.9.6 sync with later
   versions. Read receipt 0204's invariants before changing `model.ts`,
-  `exchange.ts`, `synchronize.ts`, or a store. `test/embedded/convergence.test.ts`
-  compares randomized replicas; `LEDGER_SEEDS=1-6000` runs a wider range.
+  `exchange.ts`, `synchronize.ts`, or a store. An event's id is a hash of its
+  content and a history is a set; the numbered logs of the first version were
+  removed after they lost events in review (D010). Two randomized tests guard it:
+  `LEDGER_SEEDS=1-6000` for `convergence.test.ts` and `CONSOLIDATE_SEEDS=1-3000`
+  for `consolidation.test.ts` run wider ranges.
 - First host: Loom (`/Users/kyle/Developer/active/loom`, feature `fork-ledger`,
   packet L127). It records every project's work, syncs through its Library, and
   pins the exact Ledger version, so a change to the format needs a Loom release

@@ -289,9 +289,3 @@ describe("the package entry points", () => {
     expect(stdout.trim()).toBe(Object.keys(source).sort().join());
   });
 });
-
-it("shows the same history through every query", async () => {
-  const ledger = await openTestLedger();
-  await ledger.append([{ activity: edit(["src/a.ts"]) }]);
-  expect(await visible(ledger)).toMatchObject({ vector: { [ledger.replica]: 1 } });
-});

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { applyPage, decodeCheckpoint, encodeCheckpoint, readPage } from "../../src/embedded/exchange.js";
-import { hashEvent } from "../../src/embedded/identity.js";
+import { applyPage, readPage } from "../../src/embedded/exchange.js";
+import { eventId } from "../../src/embedded/identity.js";
 import { maintainLedger } from "../../src/embedded/retention.js";
 import {
   createSyncHost,
@@ -11,7 +11,7 @@ import {
   syncLedger,
   type LedgerSyncTransport,
 } from "../../src/embedded/synchronize.js";
-import { agent, check, copyOf, edit, human, openStore, openTestLedger, random, receipt, storeKinds, TestTime, visible } from "./support.js";
+import { agent, check, copyOf, digest, edit, eventsOf, human, openStore, openTestLedger, random, receipt, storeKinds, TestTime, visible } from "./support.js";
 
 describe("sync", () => {
   it("survives a connection that drops, repeats, and delays messages", async () => {
@@ -33,7 +33,7 @@ describe("sync", () => {
         if (lost) throw new Error("response lost");
         return result;
       },
-      links: (request) => direct.links(request),
+      compare: (request) => direct.compare(request),
     };
     for (let attempt = 0; attempt < 200; attempt += 1) {
       try {
@@ -48,29 +48,35 @@ describe("sync", () => {
     expect(again).toMatchObject({ pulled: 0, pushed: 0, complete: true });
   });
 
-  it("reports history that was skipped instead of accepting it", async () => {
+  it("notices what went missing on the way, and sends it again", async () => {
     const host = await openTestLedger();
-    const client = await openTestLedger();
+    const client = await openTestLedger({ numbering: false });
     for (const name of ["a", "b", "c"]) await client.append([{ activity: edit([`src/${name}.ts`]) }]);
-    const page = await readPage(client, { since: {} });
-    const result = await applyPage(host, { ...page, events: page.events.filter((event) => event.seq !== 2) });
-    expect(result).toMatchObject({ applied: 1, gaps: [{ replica: client.replica, expected: 2, received: 3 }] });
-    expect((await applyPage(host, page)).heads).toMatchObject({ [client.replica]: { seq: 3 } });
+    const direct = localTransport(host);
+    let pushes = 0;
+    // The host says it has everything, and lost one event.
+    const report = await syncLedger(client, {
+      ...direct,
+      push: (request) => direct.push((pushes += 1) === 1 ? { ...request, events: request.events.slice(1) } : request),
+    });
+    expect(report).toMatchObject({ complete: true, pushed: 3 });
+    expect(pushes).toBe(2);
+    expect(await visible(host)).toEqual(await visible(client));
   });
 
-  it("refuses altered events, foreign replicas, and other Ledgers", async () => {
+  it("refuses altered events and other Ledgers, and keeps the rest of a page", async () => {
     const host = await openTestLedger();
     const client = await openTestLedger();
-    await client.append([{ activity: edit(["src/a.ts"]) }]);
-    const page = await readPage(client, { since: {} });
-    const [event] = page.events;
-    const altered = { ...page, events: [{ ...event!, at: "2020-01-01T00:00:00.000Z" }] };
-    expect((await applyPage(host, altered)).rejected[0]?.reason).toContain("does not match its hash");
-    const server = createSyncHost(host);
-    expect(await server.push(page, { replicas: ["rep_11111111111111111111111111"] })).toMatchObject({ applied: 0, rejected: [{ replica: client.replica }] });
+    await client.append([{ activity: edit(["src/a.ts"]) }, { activity: edit(["src/b.ts"]) }]);
+    const page = await readPage(client);
+    const [event, other] = page.events;
+    const altered = { ...page, events: [{ ...event!, at: "2020-01-01T00:00:00.000Z" }, { ...other!, extra: true }, other!, null] as never };
+    const result = await applyPage(host, altered);
+    expect(result).toMatchObject({ applied: 1, rejected: [{ event: event!.id }, { event: other!.id }, { event: "unknown" }] });
+    expect(result.rejected[0]?.reason).toContain("does not match its id");
     await expect(applyPage(host, { ...page, ledger: "led_11111111111111111111111111" })).rejects.toMatchObject({ code: "sync-incompatible" });
     await expect(applyPage(host, { ...page, protocol: 9 as 1 })).rejects.toMatchObject({ code: "sync-incompatible" });
-    expect((await host.status()).vector).toEqual({});
+    expect(await eventsOf(host)).toEqual([other]);
   });
 
   it("keeps a wrong clock from pulling everyone into the future", async () => {
@@ -78,7 +84,7 @@ describe("sync", () => {
     const host = await openTestLedger({ now: time.now });
     const broken = await openTestLedger({ now: () => Date.parse("2099-01-01T00:00:00Z") });
     await broken.append([{ activity: edit(["src/future.ts"]) }]);
-    expect(await applyPage(host, await readPage(broken, { since: {} }))).toMatchObject({ applied: 1, skewed: 1 });
+    expect(await applyPage(host, await readPage(broken))).toMatchObject({ applied: 1, skewed: 1 });
     await host.append([{ activity: edit(["src/now.ts"]) }]);
     const own = (await host.activity({ path: "src/now.ts" })).items[0];
     expect(own?.clock.startsWith(String(time.value).padStart(15, "0"))).toBe(true);
@@ -135,9 +141,9 @@ describe("sync", () => {
     await syncLedger(desktop, localTransport(host));
     for (const ledger of [host, laptop, desktop]) expect(await ledger.setting("capture")).toEqual({ exclude: ["notes/**"] });
     // An unchanged choice writes nothing, and erasing its conversation keeps it.
-    const before = (await laptop.status()).vector;
+    const before = await digest(laptop);
     await laptop.setSetting("capture", { exclude: ["notes/**"] }, { origin: human });
-    expect((await laptop.status()).vector).toEqual(before);
+    expect(await digest(laptop)).toEqual(before);
     await host.erase({ threads: ["thread-1"], reason: "Deleted" });
     expect(await host.setting("capture")).toEqual({ exclude: ["notes/**"] });
     await host.rebuildIndex();
@@ -161,7 +167,7 @@ describe("sync", () => {
     expect((await host.addReceipt(receipt("Third"))).label).toBe("R2");
   });
 
-  it.each(storeKinds)("repairs a replica that was copied and used twice (%s)", async (kind) => {
+  it.each(storeKinds)("merges a computer that was copied and used twice (%s)", async (kind) => {
     const host = await openTestLedger();
     const original = await openTestLedger({ store: await openStore(kind) });
     for (const name of ["a", "b", "c"]) await original.append([{ activity: edit([`src/${name}.ts`]) }]);
@@ -174,9 +180,7 @@ describe("sync", () => {
     await original.append([{ activity: edit(["src/d.ts"]) }]);
     await syncLedger(original, localTransport(host));
 
-    const report = await syncLedger(copy, localTransport(host));
-    expect(report).toMatchObject({ complete: true, moved: [{ replica: original.replica, events: 3 }] });
-    expect(copy.replica).not.toBe(original.replica);
+    expect(await syncLedger(copy, localTransport(host))).toMatchObject({ complete: true, pulled: 2, pushed: 3 });
     await syncLedger(original, localTransport(host));
     expect(await visible(copy)).toEqual(await visible(host));
     expect(await visible(original)).toEqual(await visible(host));
@@ -215,27 +219,43 @@ describe("sync", () => {
       expect((await ledger.records()).items).toEqual([]);
       expect((await ledger.activity()).items.map((item) => item.activity.origin.thread)).toEqual(["thread-9"]);
     }
-    expect((await desktop.status()).vector).toEqual((await host.status()).vector);
+    expect(await digest(desktop)).toEqual(await digest(host));
   });
 
-  it("syncs through expired history and keeps unsent detail", async () => {
+  it("lets each computer keep activity for as long as it likes", async () => {
     const time = new TestTime();
     const host = await openTestLedger({ now: time.now });
-    const client = await openTestLedger({ now: time.now });
+    const client = await openTestLedger({ now: time.now, numbering: false });
     await client.append([{ activity: edit(["src/a.ts"]), patches: { "src/a.ts": "+a\n" } }, { activity: edit(["src/b.ts"]) }]);
-    const { acknowledged } = await syncLedger(client, localTransport(host));
+    await client.addReceipt(receipt("Old work"));
+    await syncLedger(client, localTransport(host));
+    time.advance(1_000);
     await client.append([{ activity: edit(["src/c.ts"]), patches: { "src/c.ts": "+c\n" } }]);
     time.advance(400 * 86_400_000);
-    expect(await maintainLedger(client, { activityDays: 1, detailDays: 1, acknowledged })).toMatchObject({ expiredActivity: 2 });
+    // Everything is old, and only what the host has can go.
+    expect(await maintainLedger(client, { activityDays: 1, detailDays: 1 })).toMatchObject({ expiredActivity: 2, droppedDetail: 1 });
     await syncLedger(client, localTransport(host));
-    // The host still has everything, including the patch that was never expired.
     expect((await host.activity()).items).toHaveLength(3);
     expect(await host.store.blobs()).toHaveLength(2);
-    // A new computer that reads from the shortened copy is told what is missing.
-    const newcomer = await openTestLedger({ now: time.now });
-    await applyPage(newcomer, await readPage(client, { since: {} }));
-    expect((await newcomer.status()).withheld).toEqual({ erased: 0, expired: 2 });
-    expect((await newcomer.status()).vector).toEqual((await client.status()).vector);
+    expect(await maintainLedger(client, { activityDays: 1, detailDays: 1 })).toMatchObject({ expiredActivity: 1 });
+    // The host still has it and does not send it back, and neither asks what the other has.
+    const direct = localTransport(host);
+    const compare = (): never => {
+      throw new Error("They agree on what both keep");
+    };
+    expect(await syncLedger(client, { ...direct, compare })).toMatchObject({ complete: true, pulled: 0, pushed: 0 });
+    // A new computer gets the activity from the host, and one with a bundle of the shortened copy gets the records.
+    const newcomer = await openTestLedger({ now: time.now, numbering: false });
+    expect(await syncLedger(newcomer, { ...direct, compare })).toMatchObject({ complete: true });
+    expect((await newcomer.activity()).items).toHaveLength(3);
+    const reader = await openTestLedger({ now: time.now });
+    await importBundle(reader, await exportBundle(client));
+    expect((await reader.records()).items).toHaveLength(1);
+    expect((await reader.activity()).items).toHaveLength(0);
+    // The other way round: the host keeps less, and is not sent what it would drop.
+    await maintainLedger(host, { activityDays: 1 });
+    expect(await syncLedger(newcomer, { ...direct, compare })).toMatchObject({ complete: true, pulled: 0, pushed: 0 });
+    expect((await host.activity()).items).toHaveLength(0);
   });
 
   it("joins a local history to a shared one and sends all of it", async () => {
@@ -265,22 +285,18 @@ describe("sync", () => {
     await expect(importBundle(await openTestLedger(), damaged)).rejects.toMatchObject({ code: "invalid-argument" });
   });
 
-  it("encodes a resumable checkpoint", async () => {
-    const heads = { rep_00000000000000000000000000: { seq: 12, link: "0123456789ab" } };
-    expect(decodeCheckpoint(encodeCheckpoint(heads))).toEqual(heads);
-    expect(() => decodeCheckpoint("bm9wZQ")).toThrow("Invalid Ledger checkpoint");
-  });
-
   it("bounds a page by size but always makes progress", async () => {
     const ledger = await openTestLedger();
     const big = "x".repeat(50_000);
     for (let index = 0; index < 4; index += 1) {
       await ledger.append([{ activity: edit([`src/${index}.ts`]), patches: { [`src/${index}.ts`]: `${index}${big}` } }]);
     }
-    const page = await readPage(ledger, { since: {}, maxBytes: 10 });
-    expect(page).toMatchObject({ more: true, events: [expect.objectContaining({ seq: 1 })] });
+    const page = await readPage(ledger, { maxBytes: 10 });
+    expect(page).toMatchObject({ more: true, next: 1, events: [expect.anything()] });
     expect(page.blobs).toHaveLength(1);
-    const { hash, ...rest } = page.events[0]!;
-    expect(hashEvent(rest)).toBe(hash);
+    expect(eventId(page.events[0]!)).toBe(page.events[0]!.id);
+    // A limit that is no number is not taken for no limit.
+    expect(await readPage(ledger, { maxBytes: "all" as never, maxEvents: Number.NaN })).toMatchObject({ next: 4 });
+    expect((await readPage(ledger, { after: page.next, maxEvents: 2 })).events).toHaveLength(2);
   });
 });
