@@ -77,9 +77,15 @@ export interface FoldedRecord {
   readonly heads: readonly string[];
   readonly conflicts: readonly LedgerFieldConflict[];
   readonly number?: { readonly value: number; readonly clock: string };
-  readonly assessments: readonly { readonly assessment: LedgerAssessment; readonly clock: string; readonly at: string }[];
-  /** Each current relation with the clock at which it was first declared. */
-  readonly relations: readonly { readonly relation: LedgerRelation; readonly clock: string; readonly at: string }[];
+  readonly assessments: readonly { readonly assessment: LedgerAssessment; readonly event: string; readonly clock: string; readonly at: string }[];
+  /** Each current relation with the revision that first declared it. */
+  readonly relations: readonly {
+    readonly relation: LedgerRelation;
+    readonly event: string;
+    readonly clock: string;
+    readonly at: string;
+    readonly answers: readonly string[];
+  }[];
 }
 
 type RevisionEvent = LedgerEvent & {
@@ -110,7 +116,7 @@ export function foldRecord(id: string, events: readonly LedgerEvent[]): FoldedRe
       revisions.find((event) =>
         event.body.fields.relations?.some((candidate) => `${candidate.type}\n${candidate.target}` === key),
       ) ?? latest;
-    return { relation, clock: declared.clock, at: declared.at };
+    return { relation, event: eventId(declared), clock: declared.clock, at: declared.at, answers: declared.body.answers ?? [] };
   });
   return {
     id,
@@ -125,7 +131,7 @@ export function foldRecord(id: string, events: readonly LedgerEvent[]): FoldedRe
     conflicts: merged.conflicts,
     ...(numbers[0] ? { number: numbers[0] } : {}),
     assessments: ordered.flatMap((event) =>
-      event.body.kind === "assessment" ? [{ assessment: event.body.assessment, clock: event.clock, at: event.at }] : [],
+      event.body.kind === "assessment" ? [{ assessment: event.body.assessment, event: eventId(event), clock: event.clock, at: event.at }] : [],
     ),
     relations,
   };
@@ -242,61 +248,136 @@ const relationStatus: Partial<Record<LedgerRelation["type"], LedgerTruthStatus>>
 /** Relation types that change whether their target still holds. */
 export const truthRelations = Object.keys(relationStatus) as readonly LedgerRelation["type"][];
 
-/** Loads folded records and the records that point at them. */
+/** Loads folded records and the records that judge them. */
 export interface TruthGraph {
   record(id: string): Promise<FoldedRecord | undefined>;
   /** Records with a truth relation to this one. */
   sources(id: string): Promise<readonly FoldedRecord[]>;
 }
 
+interface Judgment {
+  readonly event: string;
+  readonly clock: string;
+  readonly answers: readonly string[];
+  /** The record whose relation makes the judgment. An assessment stands on its own. */
+  readonly source?: string;
+  readonly truth: LedgerTruth;
+}
+
 /**
- * Whether a record still holds. The latest judgment wins, whether it is an
- * explicit assessment or another record's relation. A relation counts only
- * while the record that declares it holds itself: reverting a replacement
- * brings back what it replaced.
+ * Whether records still hold.
+ *
+ * A judgment is an assessment, or another record's relation. A relation counts
+ * only while the record that declares it holds itself, so reverting a
+ * replacement brings back what it replaced. Of the judgments that count, one
+ * that another names in `answers` is out, and the latest of the rest decides.
+ * Answers matter because clocks can be wrong: without them, a judgment dated in
+ * 2099 could never be overruled.
+ *
+ * Records can judge each other in a circle. There is no first one to decide
+ * then, so every judgment made from inside a circle counts. That rule, like the
+ * rest, depends only on the events and not on where the calculation starts, and
+ * the work grows with the number of judgments.
  */
-export async function resolveTruth(
-  record: FoldedRecord,
-  graph: TruthGraph,
-  path: readonly string[] = [],
-): Promise<LedgerTruth> {
-  let truth: LedgerTruth = baseTruth(record);
-  let clock = "";
-  for (const { assessment, clock: at, at: since } of record.assessments) {
-    if (at <= clock) continue;
-    clock = at;
-    truth =
-      assessment.status === "confirmed" && !canConfirm(assessment)
-        ? { status: "unverified", reason: "An agent confirmed this without observed evidence.", since, by: assessment.origin }
-        : {
-            status: assessment.status,
-            reason: assessment.reason,
-            since,
-            by: assessment.origin,
-            ...(assessment.scope ? { scope: assessment.scope } : {}),
-          };
-  }
-  for (const source of await graph.sources(record.id)) {
-    if (source.id === record.id || path.includes(source.id)) continue;
-    const declared = source.relations.filter(
-      ({ relation, clock: at }) => relation.target === record.id && relationStatus[relation.type] && at > clock,
-    );
-    if (declared.length === 0) continue;
-    const { status } = await resolveTruth(source, graph, [...path, record.id]);
-    if (status === "reverted" || status === "invalidated") continue;
-    for (const { relation, clock: at, at: since } of declared) {
-      if (at <= clock) continue;
-      clock = at;
-      truth = {
-        status: relationStatus[relation.type] as LedgerTruthStatus,
-        reason: relation.note ?? source.fields.title,
-        since,
-        by: source.fields.origin,
-        source: source.id,
-      };
+export async function resolveTruths(ids: Iterable<string>, graph: TruthGraph): Promise<ReadonlyMap<string, LedgerTruth>> {
+  const wanted = [...new Set(ids)];
+  const judgments = new Map<string, readonly Judgment[]>();
+  const records = new Map<string, FoldedRecord>();
+  const judged = new Map<string, string[]>();
+  for (const queue = [...wanted]; queue.length > 0; ) {
+    const id = queue.pop() as string;
+    if (judgments.has(id)) continue;
+    const record = await graph.record(id);
+    if (!record) {
+      judgments.set(id, []);
+      continue;
+    }
+    records.set(id, record);
+    const found = judgmentsOf(record, await graph.sources(id));
+    judgments.set(id, found);
+    for (const source of new Set(found.flatMap((item) => (item.source ? [item.source] : [])))) {
+      const targets = judged.get(source);
+      if (targets) targets.push(id);
+      else judged.set(source, [id]);
+      if (!judgments.has(source)) queue.push(source);
     }
   }
-  return truth;
+  const truths = new Map<string, LedgerTruth>();
+  const waiting = new Map<string, number>();
+  const ready: string[] = [];
+  for (const id of records.keys()) {
+    const sources = new Set((judgments.get(id) ?? []).flatMap((item) => (item.source ? [item.source] : [])));
+    waiting.set(id, sources.size);
+    if (sources.size === 0) ready.push(id);
+  }
+  for (let id = ready.pop(); id !== undefined; id = ready.pop()) {
+    truths.set(id, decide(records.get(id) as FoldedRecord, judgments.get(id) ?? [], truths));
+    for (const target of judged.get(id) ?? []) {
+      const left = (waiting.get(target) ?? 0) - 1;
+      waiting.set(target, left);
+      if (left === 0) ready.push(target);
+    }
+  }
+  // What is left is in a circle, or judged from one. Decide each against the settled truths alone.
+  const settled = new Map(truths);
+  for (const [id, record] of records) if (!settled.has(id)) truths.set(id, decide(record, judgments.get(id) ?? [], settled));
+  return truths;
+}
+
+function judgmentsOf(record: FoldedRecord, sources: readonly FoldedRecord[]): readonly Judgment[] {
+  const judgments = record.assessments.map(({ assessment, clock, at, event }): Judgment => {
+    const refused = assessment.status === "confirmed" && !canConfirm(assessment);
+    return {
+      event,
+      clock,
+      answers: assessment.answers ?? [],
+      truth: {
+        status: refused ? "unverified" : assessment.status,
+        reason: refused ? "An agent confirmed this without observed evidence." : assessment.reason,
+        since: at,
+        by: assessment.origin,
+        ...(assessment.scope && !refused ? { scope: assessment.scope } : {}),
+      },
+    };
+  });
+  for (const source of sources) {
+    if (source.id === record.id) continue;
+    for (const { relation, clock, at, event, answers } of source.relations) {
+      const status = relationStatus[relation.type];
+      if (relation.target !== record.id || !status) continue;
+      judgments.push({
+        event,
+        clock,
+        answers,
+        source: source.id,
+        truth: { status, reason: relation.note ?? source.fields.title, since: at, by: source.fields.origin, source: source.id },
+      });
+    }
+  }
+  return judgments;
+}
+
+function decide(record: FoldedRecord, judgments: readonly Judgment[], truths: ReadonlyMap<string, LedgerTruth>): LedgerTruth {
+  const counted = judgments.filter(({ source }) => {
+    const status = source ? truths.get(source)?.status : undefined;
+    return status !== "reverted" && status !== "invalidated";
+  });
+  const answered = new Set(counted.flatMap((item) => item.answers));
+  let latest: Judgment | undefined;
+  for (const item of counted) {
+    if (answered.has(item.event)) continue;
+    if (!latest || item.clock > latest.clock || (item.clock === latest.clock && item.event > latest.event)) latest = item;
+  }
+  return latest?.truth ?? baseTruth(record);
+}
+
+/** Judgments of a record that a new one replaces, latest first. */
+export async function currentJudgments(id: string, graph: TruthGraph): Promise<readonly string[]> {
+  const record = await graph.record(id);
+  if (!record) return [];
+  const judgments = judgmentsOf(record, await graph.sources(id));
+  const answered = new Set(judgments.flatMap((item) => item.answers));
+  return [...new Set([...judgments].sort((left, right) => compareText(right.clock, left.clock)).map((item) => item.event))].filter((event) => !answered.has(event));
 }
 
 /** A person may confirm anything. An agent needs something a tool observed. */
@@ -377,7 +458,7 @@ export function recordIndexRow(record: LedgerRecord): LedgerIndexRow {
     `status:${record.truth.status}`,
     ...(isInForce(record.truth.status) ? ["in-force"] : []),
     ...(record.conflicts.length > 0 ? ["conflict"] : []),
-    ...(record.number === undefined ? [] : [numberTerm(record.kind, record.number)]),
+    record.number === undefined ? "unnumbered" : numberTerm(record.kind, record.number),
     `label:${record.label.toLowerCase()}`,
     ...(fields.areas ?? []).map((area) => `area:${area}`),
     ...(fields.symbols ?? []).map((symbol) => `symbol:${symbol}`),

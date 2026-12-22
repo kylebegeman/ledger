@@ -1106,8 +1106,9 @@ Ledger memory sync
 Usage:
   ledger memory sync --with <file> [--store <file>] [--json]
 
-Exchanges events both ways, so each file ends up with everything. Running it
-again, or after an interruption, is safe. The other file can live on a shared
+Exchanges events both ways, so each file ends up with everything. It exits 1
+and says so when something had to be left out. Running it again, or after an
+interruption, is safe. The other file can live on a shared
 or removable drive; a missing one is created as a copy.
 ```
 

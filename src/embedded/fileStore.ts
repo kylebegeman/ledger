@@ -1,15 +1,31 @@
-import { closeSync, fstatSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeSync } from "node:fs";
+import {
+  closeSync,
+  fstatSync,
+  fsyncSync,
+  linkSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  renameSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+  writeSync,
+} from "node:fs";
 import path from "node:path";
+import { threadId } from "node:worker_threads";
 import { LedgerError } from "../machine.js";
 import { canonicalJson, sha256 } from "./identity.js";
 import { MemoryLedgerStore } from "./memoryStore.js";
 import type { LedgerEvent, LedgerWithheldRange } from "./model.js";
-import type { LedgerStore, LedgerStoreBatch } from "./store.js";
+import { storeConflict, type LedgerStore, type LedgerStoreBatch } from "./store.js";
 
 const fileFormat = 1;
 
 /** The parts of a batch that are history. The index is rebuilt from them. */
 interface JournalLine {
+  /** Written last by a rewrite: how many commits it stands for. */
+  readonly commits?: number;
   readonly events?: readonly LedgerEvent[];
   readonly withhold?: readonly LedgerWithheldRange[];
   readonly truncate?: { readonly replica: string; readonly from: number };
@@ -44,15 +60,26 @@ class FileLedgerStore extends MemoryLedgerStore {
     this.load();
   }
 
-  override async commit(batch: LedgerStoreBatch): Promise<void> {
+  /** Reads what another process wrote, so the caller always works from the current history. */
+  override async generation(): Promise<number> {
+    if (this.changedElsewhere()) this.reload();
+    return this.commits;
+  }
+
+  override async commit(batch: LedgerStoreBatch): Promise<number> {
     this.check(batch);
     const line = journalLine(batch);
     if (line) this.append([line]);
     this.apply(batch);
+    // The index is this process's own, so a commit that only changes it is not news to others.
+    if (line) this.commits += 1;
+    return this.commits;
   }
 
   /** Rewrite the journal as the current state, without removed content. */
   override async compact(): Promise<void> {
+    // The index lives in memory only, so the count of commits is all a rewrite has to keep.
+    const { commits } = this;
     const events = [...this.log.values()].flatMap((replica) => [...replica.values()]);
     const lines: JournalLine[] = [
       { meta: Object.fromEntries(this.metadata) },
@@ -61,20 +88,26 @@ class FileLedgerStore extends MemoryLedgerStore {
       ...[...this.blobData].map(([hash, blob]) => ({
         blobs: [{ hash, clock: blob.clock, data: Buffer.from(blob.data).toString("base64") }],
       })),
+      { commits },
     ];
     const temporary = `${this.file}.${process.pid}.tmp`;
     this.locked(() => {
-      this.assertUnchanged();
-      const content = encode([{ format: fileFormat }, ...lines]);
+      // Someone else's commits are not in memory here, and a rewrite would drop them.
+      if (this.changedElsewhere()) throw storeConflict();
+      const content = Buffer.from(encode([{ format: fileFormat }, ...lines]));
       const handle = openSync(temporary, "w", 0o600);
       try {
-        writeSync(handle, content);
+        writeFully(handle, content, 0);
         fsyncSync(handle);
+        if (fstatSync(handle).size !== content.length) throw new Error(`Could not write all of ${temporary}`);
+      } catch (error) {
+        removeQuietly(temporary);
+        throw error;
       } finally {
         closeSync(handle);
       }
       renameSync(temporary, this.file);
-      this.size = Buffer.byteLength(content);
+      this.size = content.length;
       this.inode = statSync(this.file).ino;
     });
   }
@@ -90,6 +123,7 @@ class FileLedgerStore extends MemoryLedgerStore {
     // A crash can leave a partial last line. It was never acknowledged, so it is dropped.
     const end = raw.lastIndexOf(10) + 1;
     const lines = raw.subarray(0, end).toString("utf8").split("\n").filter(Boolean);
+    let base = 0;
     for (const [index, line] of lines.entries()) {
       const entry = decode(line, this.file, index + 1);
       if (index === 0) {
@@ -104,21 +138,20 @@ class FileLedgerStore extends MemoryLedgerStore {
         ...journal,
         blobs: journal.blobs?.map((blob) => ({ ...blob, data: Buffer.from(blob.data, "base64") })),
       });
+      if (journal.commits !== undefined) base = journal.commits - index;
     }
+    this.commits = lines.length === 0 ? 0 : base + lines.length - 1;
     this.size = end;
     this.inode = statSync(this.file).ino;
   }
 
   private append(lines: readonly JournalLine[]): void {
     this.locked(() => {
-      this.assertUnchanged();
+      if (this.changedElsewhere()) throw storeConflict();
       const handle = openSync(this.file, this.size === 0 ? "w" : "r+", 0o600);
       try {
         const content = Buffer.from(encode(this.size === 0 ? [{ format: fileFormat }, ...lines] : lines));
-        let written = 0;
-        while (written < content.length) {
-          written += writeSync(handle, content, written, content.length - written, this.size + written);
-        }
+        writeFully(handle, content, this.size);
         fsyncSync(handle);
         this.size += content.length;
         this.inode = fstatSync(handle).ino;
@@ -128,19 +161,13 @@ class FileLedgerStore extends MemoryLedgerStore {
     });
   }
 
-  /**
-   * Another process wrote since this one read the file. Load what it wrote, so
-   * the caller can retry against the current history. The index is not durable
-   * here, so the caller also rebuilds it.
-   */
-  private assertUnchanged(): void {
-    if (!this.changedElsewhere()) return;
+  private reload(): void {
     this.reset();
     this.size = 0;
     this.load();
-    throw new LedgerError("store-conflict", `Another process wrote to ${this.file}`, { path: this.file });
   }
 
+  /** Whether another process wrote since this one read the file. */
   private changedElsewhere(): boolean {
     let handle: number;
     try {
@@ -161,21 +188,17 @@ class FileLedgerStore extends MemoryLedgerStore {
 
   private locked(run: () => void): void {
     const lock = `${this.file}.lock`;
+    const owner = `${process.pid}:${threadId}`;
     const deadline = Date.now() + 5_000;
     for (;;) {
       try {
-        const handle = openSync(lock, "wx", 0o600);
-        writeSync(handle, String(process.pid));
-        closeSync(handle);
+        writeFileSync(lock, owner, { flag: "wx", mode: 0o600 });
         break;
       } catch (error) {
         const code = (error as NodeJS.ErrnoException).code;
         // Windows reports a lock file that is being deleted as a permission error.
         if (code !== "EEXIST" && code !== "EPERM") throw error;
-        if (isAbandoned(lock)) {
-          removeQuietly(lock);
-          continue;
-        }
+        if (breakAbandonedLock(lock, owner)) continue;
         if (Date.now() > deadline) {
           throw new LedgerError("workspace-write-locked", `Another process is writing ${this.file}`, { path: this.file });
         }
@@ -190,15 +213,40 @@ class FileLedgerStore extends MemoryLedgerStore {
   }
 }
 
-/** The process that took the lock is gone. */
-function isAbandoned(lock: string): boolean {
-  let pid: number;
+function writeFully(handle: number, content: Uint8Array, position: number): void {
+  for (let written = 0; written < content.length; ) {
+    const count = writeSync(handle, content, written, content.length - written, position + written);
+    if (count === 0) throw new Error("The disk accepted no more data");
+    written += count;
+  }
+}
+
+/** A process that dies between creating its lock and naming itself leaves an empty one. */
+const unnamedLockMs = 10_000;
+
+/** Remove a lock whose holder is gone. Only one waiter can take it, by renaming it first. */
+function breakAbandonedLock(lock: string, owner: string): boolean {
   try {
-    pid = Number(readFileSync(lock, "utf8"));
+    const seen = readFileSync(lock, "utf8");
+    if (!isAbandoned(lock, seen, owner)) return false;
+    const taken = `${lock}.${owner.replace(":", "-")}`;
+    renameSync(lock, taken);
+    const live = readFileSync(taken, "utf8") !== seen;
+    // Another waiter replaced the lock in between, so this one belongs to a live writer.
+    if (live) linkSync(taken, lock);
+    removeQuietly(taken);
+    return !live;
   } catch {
     return false;
   }
-  if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid) return false;
+}
+
+function isAbandoned(lock: string, content: string, owner: string): boolean {
+  // A write never yields, so this thread cannot be holding the lock it is waiting for.
+  if (content === owner) return true;
+  const pid = Number(content.split(":")[0]);
+  if (!content || !Number.isInteger(pid) || pid <= 0) return Date.now() - statSync(lock).mtimeMs > unnamedLockMs;
+  if (pid === process.pid) return false;
   try {
     process.kill(pid, 0);
     return false;

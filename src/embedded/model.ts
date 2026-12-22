@@ -88,6 +88,8 @@ export interface LedgerActivity {
    */
   readonly key?: string;
   readonly files?: readonly LedgerFileChange[];
+  /** How many more files changed than are listed. */
+  readonly moreFiles?: number;
   readonly command?: LedgerCommandRun;
   readonly commit?: {
     readonly sha: string;
@@ -236,10 +238,13 @@ export const ledgerTruthStatuses = [
 /** Whether a record can be relied on today. */
 export type LedgerTruthStatus = (typeof ledgerTruthStatuses)[number];
 
-/** Evidence copied into an assessment, so it survives the activity it came from. */
+/**
+ * What an assessment rests on. The outcome is copied so it outlives the
+ * activity; its words are not, so erasing the activity erases them.
+ */
 export interface LedgerAssessmentEvidence {
   readonly activity: string;
-  readonly summary: string;
+  readonly type: string;
   readonly outcome: LedgerCommandOutcome;
   readonly at: string;
 }
@@ -252,6 +257,8 @@ export interface LedgerAssessment {
   readonly evidence?: readonly LedgerAssessmentEvidence[];
   /** For `partially-superseded`: the parts that no longer hold. */
   readonly scope?: readonly string[];
+  /** See `answers` on revisions. */
+  readonly answers?: readonly string[];
 }
 
 /** Selects history to erase on every replica, including events that arrive later. */
@@ -259,8 +266,11 @@ export interface LedgerErasure {
   readonly records?: readonly string[];
   readonly threads?: readonly string[];
   readonly sessions?: readonly string[];
-  /** Coverage patterns. An activity naming a matching file is erased whole. */
-  readonly paths?: readonly string[];
+  /**
+   * Coverage patterns. Activity that names a matching file is erased whole.
+   * Receipts that list the file keep its name; erase them with `records`.
+   */
+  readonly activityPaths?: readonly string[];
   readonly reason: string;
 }
 
@@ -273,6 +283,11 @@ export type LedgerEventBody =
       readonly fields: LedgerReceiptFields;
       /** Who made this revision, when it was not the record's own origin. */
       readonly by?: LedgerOrigin;
+      /**
+       * Judgments of the related records that the writer had seen. This one
+       * replaces them even when a wrong clock dated them later.
+       */
+      readonly answers?: readonly string[];
     }
   | {
       readonly kind: "knowledge";
@@ -280,6 +295,7 @@ export type LedgerEventBody =
       readonly parents: readonly string[];
       readonly fields: LedgerKnowledgeFields;
       readonly by?: LedgerOrigin;
+      readonly answers?: readonly string[];
     }
   | { readonly kind: "assessment"; readonly assessment: LedgerAssessment }
   | { readonly kind: "number"; readonly record: string; readonly number: number }
@@ -296,7 +312,9 @@ export interface LedgerEvent {
   /** When the thing happened, which can be earlier than when it was recorded. */
   readonly at: string;
   readonly body: LedgerEventBody;
-  /** Hash of the previous event of this replica, which shows when two copies of a replica part ways. */
+  /** Random, so nobody can guess erased content and check it against a hash. */
+  readonly salt: string;
+  /** Short hash of the previous event of this replica. Equal hashes mean equal histories up to there. */
   readonly prev?: string;
   /** SHA-256 of the canonical event without this field. */
   readonly hash: string;
@@ -308,7 +326,25 @@ export interface LedgerWithheldRange {
   readonly first: number;
   readonly last: number;
   readonly reason: "erased" | "expired";
+  /** The short hash of each event in order, so copies can still be compared. */
+  readonly hashes: string;
 }
+
+/** Length of a short hash, in hex characters. */
+export const shortHashLength = 12;
+
+export function shortHash(hash: string): string {
+  return hash.slice(0, shortHashLength);
+}
+
+/** Where a copy of a replica's log ends. */
+export interface LedgerHead {
+  readonly seq: number;
+  /** Short hash of the event at `seq`. */
+  readonly hash: string;
+}
+
+export type LedgerHeads = Readonly<Record<string, LedgerHead>>;
 
 /** Highest contiguous sequence number held per replica. */
 export type LedgerVector = Readonly<Record<string, number>>;

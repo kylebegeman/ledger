@@ -1,5 +1,14 @@
 import { LedgerError } from "../machine.js";
-import type { LedgerBlob, LedgerEvent, LedgerEventBody, LedgerVector, LedgerWithheldRange } from "./model.js";
+import {
+  shortHash,
+  shortHashLength,
+  type LedgerBlob,
+  type LedgerEvent,
+  type LedgerEventBody,
+  type LedgerHeads,
+  type LedgerWithheldRange,
+} from "./model.js";
+import { isUnderstood, maxRangeEvents } from "./schema.js";
 
 /**
  * What an embedded Ledger needs from storage. The engine decides everything
@@ -10,13 +19,23 @@ export interface LedgerStore {
   readonly kind: string;
   /** False when the index must be rebuilt from events after opening. */
   readonly durableIndex: boolean;
+  /**
+   * Counts commits. Each commit names the generation it was computed from, so a
+   * process never acts on what another one has already changed. A store that
+   * keeps a copy in memory reads newer content here.
+   */
+  generation(): Promise<number>;
   meta(key: string): Promise<string | undefined>;
-  vector(): Promise<LedgerVector>;
+  heads(): Promise<LedgerHeads>;
+  /** Short hash of any event this store accounts for, whether or not it has the content. */
+  hashAt(replica: string, seq: number): Promise<string | undefined>;
   event(replica: string, seq: number): Promise<LedgerEvent | undefined>;
   /** Events of one replica after a sequence number, in order. */
   events(replica: string, after: number, limit: number): Promise<readonly LedgerEvent[]>;
   /** Every event about one subject, in clock order. See `eventSubject`. */
   about(subject: string): Promise<readonly LedgerEvent[]>;
+  /** Stored revisions written from this one. */
+  children(event: string): Promise<readonly LedgerEvent[]>;
   withheld(replica?: string): Promise<readonly LedgerWithheldRange[]>;
   find(query: LedgerFindQuery): Promise<readonly LedgerIndexRow[]>;
   /** Distinct terms with a prefix, most used first. */
@@ -25,9 +44,10 @@ export interface LedgerStore {
   /** Stored blobs, oldest first, with whether any event still refers to them. */
   blobs(): Promise<readonly LedgerStoredBlob[]>;
   stats(): Promise<LedgerStoreStats>;
-  commit(batch: LedgerStoreBatch): Promise<void>;
-  /** Give space back to the operating system. */
-  compact(): Promise<void>;
+  /** Apply a batch and return the new generation. */
+  commit(batch: LedgerStoreBatch): Promise<number>;
+  /** Give space back to the operating system. With `scrub`, also make sure no removed text is left in the file. */
+  compact(options?: { readonly scrub?: boolean }): Promise<void>;
   close(): Promise<void>;
 }
 
@@ -85,9 +105,11 @@ export interface LedgerStoreStats {
 }
 
 export interface LedgerStoreBatch {
-  /** The commit fails with `store-conflict` unless these are the stored sequence heads. */
-  readonly expect?: LedgerVector;
+  /** The generation this batch was computed from. The commit fails with `store-conflict` when it has passed. */
+  readonly generation: number;
   readonly events?: readonly LedgerEvent[];
+  /** Stored events whose subject, blobs, and parents are worked out again. */
+  readonly relabel?: readonly LedgerEvent[];
   /** Remove these events, and the blobs only they refer to. The sequence numbers stay accounted for. */
   readonly withhold?: readonly LedgerWithheldRange[];
   /** Forget a replica's events from a sequence number on, to renumber them. Blobs stay. */
@@ -100,8 +122,12 @@ export interface LedgerStoreBatch {
   readonly meta?: Readonly<Record<string, string | null>>;
 }
 
+/** Subject of events this version cannot read. They are kept and synced, but nothing else uses them. */
+export const opaqueSubject = "opaque";
+
 /** What an event is about: the record it revises or judges, or the fact its key names. */
 export function eventSubject(body: LedgerEventBody): string {
+  if (!isUnderstood(body)) return opaqueSubject;
   switch (body.kind) {
     case "receipt":
     case "knowledge":
@@ -118,6 +144,7 @@ export function eventSubject(body: LedgerEventBody): string {
 
 /** Hashes of the blobs an event refers to. */
 export function eventBlobs(body: LedgerEventBody): readonly string[] {
+  if (!isUnderstood(body)) return [];
   if (body.kind === "activity") {
     const hashes = (body.activity.files ?? []).flatMap((file) => (file.patch ? [file.patch] : []));
     return body.activity.command?.output ? [...hashes, body.activity.command.output] : hashes;
@@ -126,6 +153,11 @@ export function eventBlobs(body: LedgerEventBody): readonly string[] {
     return (body.fields.evidence ?? []).flatMap((item) => (item.kind === "blob" ? [item.ref] : []));
   }
   return [];
+}
+
+/** The revisions a revision was written from. */
+export function eventParents(body: LedgerEventBody): readonly string[] {
+  return isUnderstood(body) && (body.kind === "receipt" || body.kind === "knowledge") ? body.parents : [];
 }
 
 /** Pair blobs with the clock of the last of these events that refers to them. */
@@ -141,59 +173,65 @@ export function clockedBlobs(
   });
 }
 
-export function storeConflict(replica: string): LedgerError {
-  return new LedgerError("store-conflict", `Another process wrote to this Ledger (${replica})`, { replica });
+export function storeConflict(): LedgerError {
+  return new LedgerError("store-conflict", "Another process wrote to this Ledger");
 }
 
-type Span = readonly [first: number, last: number];
+/** Account for events whose content is going away. */
+export function withholdEvents(events: readonly LedgerEvent[], reason: LedgerWithheldRange["reason"]): readonly LedgerWithheldRange[] {
+  return mergeRanges(events.map((event) => ({ replica: event.replica, first: event.seq, last: event.seq, reason, hashes: shortHash(event.hash) })));
+}
+
+/** The part of a range from one sequence number to another. */
+export function sliceRange(range: LedgerWithheldRange, first: number, last: number): LedgerWithheldRange {
+  const from = Math.max(first, range.first);
+  const to = Math.min(last, range.last);
+  return {
+    ...range,
+    first: from,
+    last: to,
+    hashes: range.hashes.slice((from - range.first) * shortHashLength, (to - range.first + 1) * shortHashLength),
+  };
+}
+
+export function rangeHash(range: LedgerWithheldRange, seq: number): string {
+  return range.hashes.slice((seq - range.first) * shortHashLength, (seq - range.first + 1) * shortHashLength);
+}
 
 /**
  * Normalize accounting for removed history: ranges never overlap, neighbors
- * join, and an erasure wins over an expiry because it must stay erased.
+ * join up to a limit, and an erasure wins over an expiry because it must stay
+ * erased.
  */
 export function mergeRanges(ranges: readonly LedgerWithheldRange[]): readonly LedgerWithheldRange[] {
   const merged: LedgerWithheldRange[] = [];
   for (const replica of [...new Set(ranges.map((range) => range.replica))].sort()) {
-    const spans = (reason: LedgerWithheldRange["reason"]): readonly Span[] =>
-      joinSpans(ranges.filter((range) => range.replica === replica && range.reason === reason).map((range) => [range.first, range.last]));
-    const erased = spans("erased");
-    const expired = spans("expired").flatMap((span) => subtractSpans(span, erased));
-    merged.push(
-      ...[
-        ...erased.map(([first, last]) => ({ replica, first, last, reason: "erased" as const })),
-        ...expired.map(([first, last]) => ({ replica, first, last, reason: "expired" as const })),
-      ].sort((left, right) => left.first - right.first),
-    );
+    const events = new Map<number, { reason: LedgerWithheldRange["reason"]; hash: string }>();
+    for (const range of ranges) {
+      if (range.replica !== replica) continue;
+      for (let seq = range.first; seq <= range.last; seq += 1) {
+        if (range.reason === "erased" || !events.has(seq)) events.set(seq, { reason: range.reason, hash: rangeHash(range, seq) });
+      }
+    }
+    let run: { first: number; last: number; reason: LedgerWithheldRange["reason"]; hashes: string[] } | undefined;
+    const close = (): void => {
+      if (run) merged.push({ replica, first: run.first, last: run.last, reason: run.reason, hashes: run.hashes.join("") });
+    };
+    for (const [seq, { reason, hash }] of [...events].sort(([left], [right]) => left - right)) {
+      if (run && seq === run.last + 1 && reason === run.reason && run.hashes.length < maxRangeEvents) {
+        run.last = seq;
+        run.hashes.push(hash);
+      } else {
+        close();
+        run = { first: seq, last: seq, reason, hashes: [hash] };
+      }
+    }
+    close();
   }
   return merged;
 }
 
-function joinSpans(spans: readonly Span[]): readonly Span[] {
-  const joined: [number, number][] = [];
-  for (const [first, last] of [...spans].sort((left, right) => left[0] - right[0])) {
-    const previous = joined.at(-1);
-    if (previous && first <= previous[1] + 1) previous[1] = Math.max(previous[1], last);
-    else joined.push([first, last]);
-  }
-  return joined;
-}
-
-function subtractSpans(span: Span, removed: readonly Span[]): readonly Span[] {
-  let rest: Span[] = [span];
-  for (const [first, last] of removed) {
-    rest = rest.flatMap(([from, to]): Span[] => {
-      if (last < from || first > to) return [[from, to]];
-      return [...(from < first ? [[from, first - 1] as Span] : []), ...(to > last ? [[last + 1, to] as Span] : [])];
-    });
-  }
-  return rest;
-}
-
-/** Whether a sequence number falls in one of a replica's withheld ranges. */
-export function withheldAt(
-  ranges: readonly LedgerWithheldRange[],
-  replica: string,
-  seq: number,
-): LedgerWithheldRange | undefined {
+/** Find the withheld range that holds a sequence number. */
+export function withheldAt(ranges: readonly LedgerWithheldRange[], replica: string, seq: number): LedgerWithheldRange | undefined {
   return ranges.find((range) => range.replica === replica && range.first <= seq && seq <= range.last);
 }

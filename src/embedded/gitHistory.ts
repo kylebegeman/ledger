@@ -28,6 +28,7 @@ async function tryGit(root: string, args: readonly string[]): Promise<string | u
   }
 }
 
+const commitPage = 200;
 const commitPattern = /^[0-9a-f]{40,64}$/;
 
 export interface ReadCommitsOptions {
@@ -35,7 +36,10 @@ export interface ReadCommitsOptions {
   /** Leave out commits reachable from here. */
   readonly since?: string;
   readonly until?: string;
+  /** Most commits to read, counting from the oldest. */
   readonly limit?: number;
+  /** Commits to pass over first, counting from the oldest. */
+  readonly skip?: number;
 }
 
 /** Commits with their changed files, oldest first. */
@@ -47,23 +51,24 @@ export async function readCommits(options: ReadCommitsOptions): Promise<readonly
     }
   }
   const range = options.since ? [`${options.since}..${until}`] : [until];
+  // Git counts limits from the newest commit, so pick the ones to read by name.
+  const listed = (await git(options.root, ["rev-list", "--reverse", ...range, "--"])).split("\n").filter(Boolean);
+  const skip = Math.max(0, Math.floor(options.skip ?? 0));
+  const wanted = listed.slice(skip, skip + Math.max(1, Math.floor(options.limit ?? 500)));
+  if (wanted.length === 0) return [];
   const output = await git(options.root, [
     "log",
-    `--max-count=${Math.max(1, Math.floor(options.limit ?? 500))}`,
+    "--no-walk=unsorted",
     "--no-renames",
     "--no-ext-diff",
     "--raw",
     "--numstat",
     "--abbrev=40",
     "--format=%x1e%H%x1f%P%x1f%cI%x1f%s%x1f%b%x1d",
-    ...range,
+    ...wanted,
     "--",
   ]);
-  return output
-    .split("\x1e")
-    .slice(1)
-    .map(parseCommit)
-    .reverse();
+  return output.split("\x1e").slice(1).map(parseCommit);
 }
 
 function parseCommit(text: string): CommitInput {
@@ -116,7 +121,7 @@ export interface ResumeResult {
 export async function checkpointCapture(ledger: Ledger, target: Pick<CaptureTarget, "root" | "checkout">): Promise<void> {
   const state = await checkoutState(target.root);
   const checkpoint: CaptureCheckpoint = { at: new Date(ledger.now()).toISOString(), ...state };
-  await ledger.exclusive(() => ledger.store.commit({ meta: { [checkpointKey(target.checkout)]: JSON.stringify(checkpoint) } }));
+  await ledger.transact(() => ledger.commit({ meta: { [checkpointKey(target.checkout)]: JSON.stringify(checkpoint) } }));
 }
 
 /**
@@ -140,20 +145,25 @@ export async function resumeCapture(ledger: Ledger, target: CaptureTarget): Prom
       previous.head !== undefined &&
       previous.head !== current.head &&
       (current.head === undefined || (await tryGit(target.root, ["merge-base", "--is-ancestor", previous.head, current.head])) === undefined);
-    const commits = previous.head && current.head && previous.head !== current.head
-      ? await readCommits({ root: target.root, since: previous.head, until: current.head })
-      : [];
-    await recorder.commits(commits);
+    let recovered = 0;
+    if (previous.head && current.head && previous.head !== current.head) {
+      for (;;) {
+        const commits = await readCommits({ root: target.root, since: previous.head, until: current.head, skip: recovered, limit: commitPage });
+        await recorder.commits(commits);
+        recovered += commits.length;
+        if (commits.length < commitPage) break;
+      }
+    }
     const gap = rewritten ? "history-rewritten" : previous.tree !== current.tree ? "recorder-offline" : undefined;
     if (gap) {
       await recorder.gap(
-        { reason: gap, from: previous.at, to, recoveredCommits: commits.length },
+        { reason: gap, from: previous.at, to, recoveredCommits: recovered },
         gap === "history-rewritten"
           ? "The branch history was rewritten while nothing was recording."
           : "Files changed while nothing was recording. Edits that were overwritten are not in this history.",
       );
     }
-    result = { commits: commits.length, ...(gap ? { gap } : {}) };
+    result = { commits: recovered, ...(gap ? { gap } : {}) };
   }
   await checkpointCapture(ledger, target);
   return result;

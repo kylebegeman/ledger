@@ -58,16 +58,20 @@ export function canonicalJson(value: unknown): string {
   return `{${keys.map((key) => `${JSON.stringify(key)}:${canonicalJson(record[key])}`).join(",")}}`;
 }
 
+export function createSalt(): string {
+  return randomBytes(16).toString("hex");
+}
+
 export function sha256(content: string | Uint8Array): string {
   return createHash("sha256").update(content).digest("hex");
 }
 
 export function hashEvent(event: Omit<LedgerEvent, "hash">): string {
-  const { v, replica, seq, clock, at, body, prev } = event;
-  return sha256(canonicalJson({ v, replica, seq, clock, at, body, prev }));
+  const { v, replica, seq, clock, at, body, salt, prev } = event;
+  return sha256(canonicalJson({ v, replica, seq, clock, at, body, salt, prev }));
 }
 
-/** How far ahead of this computer a remote clock may pull the local one. */
+/** How far ahead of this computer a clock may pull the local one. */
 export const maxClockDriftMs = 5 * 60_000;
 
 const maxCounter = 0xffff;
@@ -84,9 +88,11 @@ export class LedgerClock {
   constructor(
     private readonly replica: string,
     private readonly now: () => number,
+    /** Where this replica's own clock stopped. It is continued even when the computer's clock went back. */
     last?: string,
   ) {
-    if (last) this.observe(last);
+    const parsed = last ? parseClock(last) : undefined;
+    if (parsed) ({ wall: this.wall, counter: this.counter } = parsed);
   }
 
   tick(): string {
@@ -111,15 +117,20 @@ export class LedgerClock {
   /** Move past a clock seen elsewhere. A clock from too far in the future is ignored. */
   observe(clock: string): boolean {
     const parsed = parseClock(clock);
-    if (!parsed) return false;
-    const ownEvent = parsed.replica === this.replica;
-    if (!ownEvent && parsed.wall > this.now() + maxClockDriftMs) return false;
+    if (!parsed || parsed.wall > this.now() + maxClockDriftMs) return false;
     if (parsed.wall > this.wall || (parsed.wall === this.wall && parsed.counter > this.counter)) {
       this.wall = parsed.wall;
       this.counter = parsed.counter;
     }
     return true;
   }
+}
+
+/** The same moment in another replica's log. */
+export function moveClock(clock: string, replica: string): string {
+  const parsed = parseClock(clock);
+  if (!parsed) throw new LedgerError("invalid-argument", `Not a Ledger clock: ${clock}`);
+  return formatClock(parsed.wall, parsed.counter, replica);
 }
 
 function formatClock(wall: number, counter: number, replica: string): string {

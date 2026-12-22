@@ -20,6 +20,7 @@ export type LedgerErrorCode =
   | "render-validation-failed"
   | "confirmation-needs-evidence"
   | "history-diverged"
+  | "history-erased"
   | "record-conflict"
   | "store-conflict"
   | "sync-incompatible"

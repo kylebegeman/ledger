@@ -214,8 +214,9 @@ export const memorySyncOperation = defineOperation<MemorySyncInput, LedgerSyncRe
     usage: "ledger memory sync --with <file> [--store <file>] [--json]",
     flags: { ...storeFlag, with: { type: "string", description: "The other copy." } },
     json: true,
-    help: `Exchanges events both ways, so each file ends up with everything. Running it
-again, or after an interruption, is safe. The other file can live on a shared
+    help: `Exchanges events both ways, so each file ends up with everything. It exits 1
+and says so when something had to be left out. Running it again, or after an
+interruption, is safe. The other file can live on a shared
 or removable drive; a missing one is created as a copy.`,
   },
   async run(context, input) {
@@ -226,10 +227,10 @@ or removable drive; a missing one is created as a copy.`,
       const fresh = !(await stat(other).catch(() => undefined));
       return withLedger(other, true, (host) => syncLedger(ledger, localTransport(host)), fresh ? { ledger: ledger.id } : {});
     });
-    return { data, exitCode: data.gaps.length + data.rejected.length > 0 ? 1 : 0 };
+    return { data, exitCode: data.complete ? 0 : 1 };
   },
   format: (data) => {
-    const problems = data.gaps.length + data.rejected.length;
+    const problems = data.gaps.length + data.rejected.length + data.divergences.length;
     return `Received ${data.pulled}, sent ${data.pushed}.${problems > 0 ? ` ${problems} ${plural(problems, "problem", "problems")} left history out; see --json.` : ""}`;
   },
 });

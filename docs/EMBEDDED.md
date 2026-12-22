@@ -97,7 +97,9 @@ A record's `truth` says whether it still holds: `confirmed`, `unverified`,
 - An agent can confirm a record only with evidence of a recorded passing check
   or commit. Otherwise `assess` fails with `confirmation-needs-evidence`.
 - The latest judgment wins, whether it is an assessment or another record that
-  supersedes, reverts, invalidates, or disputes this one.
+  supersedes, reverts, invalidates, or disputes this one. A judgment also names
+  the ones its writer had seen and replaces them whatever their dates say, so a
+  computer whose clock was wrong cannot have the last word forever.
 - A record that was itself reverted or invalidated no longer affects others.
   Reverting a replacement brings back what it replaced.
 
@@ -113,7 +115,9 @@ A record's `truth` says whether it still holds: `confirmed`, `unverified`,
 
 A store applies one batch atomically and decides nothing about meaning, so an
 application can write its own over a database it already has. Files are created
-with owner-only permissions. Several processes can write to one store.
+with owner-only permissions. Several processes can write to one store: each
+change is worked out against the state it commits to, and starts over when
+another process got there first.
 
 The index is derived. `rebuildIndex()` recomputes it from the events, and it is
 rebuilt on open when its format changes.
@@ -121,7 +125,7 @@ rebuilt on open when its format changes.
 `maintainLedger` applies retention: `activityDays`, `detailDays` for patches and
 output, and `maxBytes`. When space runs out, the oldest detail goes first, then
 the oldest activity. Pass the `acknowledged` value from the last sync and
-nothing the host has not received is removed. `overBudget` is true when records
+nothing the host does not have is removed. `overBudget` is true when records
 alone exceed the limit.
 
 Patches and output are stored once per distinct content and compressed.
@@ -161,10 +165,12 @@ import { createSyncHost, syncLedger } from "@kylebegeman/ledger/sync";
 // On the host, behind the application's own sign-in:
 const host = createSyncHost(hostLedger);
 app.post("/pull", (request) => host.pull(request.body));
-app.post("/push", (request) => host.push(request.body, { replicas: replicasOf(request.user) }));
+app.post("/push", (request) => host.push(request.body, permissionsOf(request.user)));
+app.post("/hashes", (request) => host.hashes(request.body));
 
 // On each computer:
-await syncLedger(ledger, { pull, push });
+const report = await syncLedger(ledger, { pull, push, hashes });
+if (!report.complete) warn(report);
 ```
 
 - **Interruption is safe.** Pages can be lost, repeated, or delayed. Applying
@@ -172,17 +178,25 @@ await syncLedger(ledger, { pull, push });
 - **Order does not matter.** Every view is a function of the set of events, so
   replicas with the same events show the same records, statuses, and labels.
 - **Missing history is refused.** Events after a hole are not accepted, and the
-  hole is reported in `gaps`.
-- **Events cannot be altered on the way.** Each carries its hash and the hash of
-  the event before it.
+  hole is reported in `gaps`. One replica that cannot continue does not hold up
+  the others, and `complete` is false whenever something was left out.
+- **Altered events are refused.** Each carries its hash and the hash of the
+  event before it. Hashes catch damage and mix-ups. They do not prove who wrote
+  something, so the host has to know its clients.
 - **Copied replicas repair themselves.** When a disk is cloned or an old backup
   restored, two copies can write different events under one number. The next
-  sync finds where they part and gives the later writer a new replica id.
+  sync finds where they part and moves the later writer's events to a new
+  replica id. A host restored from a backup gets its lost history back from its
+  clients the same way.
 - **Clocks may disagree.** Events are ordered by a hybrid logical clock. One
   from more than five minutes ahead is kept but cannot move other clocks.
 
-`push` takes the replicas a client may write for. Decide them from who signed
-in, not from the page.
+`push` takes what a client may do: the `replicas` it may write for, or `any`,
+and whether it may send `erasures`. Decide both from who signed in, not from
+the page. A client limited to its own replicas cannot pass on history it holds
+for another computer, such as a bundle restored from one that was lost. A
+refused erasure stops that client's later history too, so let a client erase
+only when the host accepts it.
 
 When two computers edit one record, fields that only one of them changed merge,
 and lists such as areas and invariants combine. A field both changed shows the
@@ -195,12 +209,19 @@ gets a suffix.
 
 ## Erasing
 
-`erase` removes conversations, sessions, records, or paths here and on every
-replica that syncs. Later arrivals that match are dropped, so a computer that
-was offline cannot bring them back. A record is erased whole when any of its
-revisions came from an erased conversation, because each revision holds the
-full record. The sequence numbers stay accounted for, and stores overwrite the
-content on disk.
+`erase` removes conversations, sessions, or records here and on every replica
+that syncs. Later arrivals that match are dropped, so a computer that was
+offline cannot bring them back, and new work in an erased conversation is
+refused with `history-erased`.
+
+Each revision of a record holds the whole record, so when one came from an
+erased conversation, the revisions written after it go too. Earlier ones stay.
+`activityPaths` erases recorded edits of matching files; receipts that list
+such a file keep its name, and `records` erases those.
+
+What remains is a place in the log and a short hash. Events are salted, so the
+hash cannot be used to guess the content. Stores rewrite their file to clear
+the text, and finish that on the next open if it was interrupted.
 
 Erasure cannot reach a bundle or export that was already made.
 

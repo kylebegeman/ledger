@@ -21,9 +21,7 @@ export function matchesGlob(filePath: string, pattern: string): boolean {
     const suffix = normalizedPattern.slice(3);
     return normalizedPath === suffix || normalizedPath.endsWith(`/${suffix}`);
   }
-  if (normalizedPattern.includes("*")) {
-    return globToRegExp(normalizedPattern).test(normalizedPath);
-  }
+  if (normalizedPattern.includes("*")) return wildcardMatches(normalizedPath, normalizedPattern);
   return normalizedPath === normalizedPattern;
 }
 
@@ -55,27 +53,33 @@ export function isCoveragePattern(filePath: string): boolean {
   );
 }
 
-function globToRegExp(pattern: string): RegExp {
-  let source = "^";
+/**
+ * Match `*` within a path segment and `**` across segments. The work grows with
+ * the path times the pattern, so a pattern from elsewhere cannot stall it the
+ * way a backtracking expression with several `**` would.
+ */
+function wildcardMatches(text: string, pattern: string): boolean {
+  let reachable = new Uint8Array(text.length + 1);
+  reachable[0] = 1;
   for (let index = 0; index < pattern.length; index += 1) {
-    const character = pattern[index];
-    if (character === "*") {
-      if (pattern[index + 1] === "*") {
-        source += ".*";
-        index += 1;
-      } else {
-        source += "[^/]*";
+    const next = new Uint8Array(text.length + 1);
+    if (pattern[index] === "*") {
+      const across = pattern[index + 1] === "*";
+      if (across) index += 1;
+      let open = false;
+      for (let position = 0; position <= text.length; position += 1) {
+        if (position > 0 && !across && text[position - 1] === "/") open = false;
+        if (reachable[position]) open = true;
+        if (open) next[position] = 1;
       }
     } else {
-      source += escapeRegExp(character ?? "");
+      for (let position = 0; position < text.length; position += 1) {
+        if (reachable[position] && text[position] === pattern[index]) next[position + 1] = 1;
+      }
     }
+    reachable = next;
   }
-  source += "$";
-  return new RegExp(source);
-}
-
-function escapeRegExp(value: string): string {
-  return value.replace(/[|\\{}()[\]^$+?.]/g, "\\$&");
+  return reachable[text.length] === 1;
 }
 
 function matchesPrefix(filePath: string, prefix: string): boolean {

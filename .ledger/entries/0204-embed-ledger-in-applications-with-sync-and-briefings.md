@@ -19,6 +19,7 @@ files:
   - "package.json"
   - "src/embedded/**"
   - "src/machine.ts"
+  - "src/pathPatterns.ts"
   - "test/embedded/**"
 symbols:
   - "openLedger"
@@ -80,10 +81,20 @@ and the rejected alternatives.
 - Files: `src/embedded/**`, `src/machine.ts`, `test/embedded/**`
 - Changed: The engine, three stores behind one contract, and their tests. New
   error codes: `confirmation-needs-evidence`, `history-diverged`,
-  `record-conflict`, `store-conflict`, and `sync-incompatible`.
-- Anchor: `openLedger`, `LedgerStore`, `foldRecord`, `resolveTruth`, `applyPage`
+  `history-erased`, `record-conflict`, `store-conflict`, and
+  `sync-incompatible`.
+- Anchor: `openLedger`, `LedgerStore`, `foldRecord`, `resolveTruths`, `applyPage`
 - On conflict: Views must stay functions of the event set. Anything that
-  depends on arrival order makes replicas disagree.
+  depends on arrival order makes replicas disagree. Every change runs inside
+  `transact` and must start from what the store holds.
+
+### Path patterns
+
+- Files: `src/pathPatterns.ts`
+- Changed: Wildcards match in time proportional to path times pattern, instead
+  of through a backtracking expression.
+- Anchor: `wildcardMatches`
+- On conflict: Patterns can arrive from another computer, so keep the bound.
 
 ### Package entry points
 
@@ -114,9 +125,15 @@ embed Ledger with no new dependency.
 - Replicas that hold the same events show the same records, statuses, labels,
   and conflicts, whatever order the events arrived in.
 - An event is accepted only when every earlier event of its replica is
-  accounted for.
+  accounted for and it follows the same history.
+- Sync reports `complete` only when nothing was left out.
+- Nothing from a page is stored while two copies of a replica disagree.
+- A replica never writes while its own later events are still arriving.
 - Text is redacted before it is hashed or stored.
-- Erased content does not come back, including from a replica that was offline.
+- Erased content does not come back, including from a replica that was offline,
+  and cannot be guessed from what is kept.
+- Work on a page or a query grows no faster than its size allows, whoever sent
+  it.
 - Retention never removes receipts, knowledge, or history the host has not
   acknowledged.
 - Consolidation never replaces a statement or title that someone wrote.
@@ -131,10 +148,17 @@ embed Ledger with no new dependency.
 
 ## Notes
 
+An independent review of the first version reproduced 21 defects, among them
+unnoticed clones, content left behind after erasure, and pages that could stall
+a host. Each has a test in `test/embedded/durability.test.ts`. The randomized
+convergence test had also passed without ever creating a record; the version
+here checks that it reached conflicts, erasures, clones, and every truth status.
+6,000 seeds of the same simulation ran without a difference.
+
 On an M-series Mac with 60,000 edits and 3,000 receipts in a 148 MB SQLite
-file, recording a turn took under 1 ms, a briefing 25 ms, a search 2 to 4 ms,
-and a sync with nothing new 0.1 ms. Sending the whole history to an empty host
-took 8 seconds.
+file, recording a turn took 1 ms, a briefing 36 ms, a search 3 to 6 ms, and a
+sync with nothing new 1 ms. Sending the whole history to an empty host took 10
+seconds.
 
 Redaction found credential-shaped text in about 0.07% of the lines of a
 1.1-million-line codebase, nearly all of it test fixtures.

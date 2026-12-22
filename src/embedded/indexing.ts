@@ -3,29 +3,35 @@ import { coveragePatternMatches } from "../pathPatterns.js";
 import { compareText } from "./identity.js";
 import {
   eventId,
+  isRecordId,
   type LedgerErasure,
   type LedgerEvent,
   type LedgerRecordFields,
-  type LedgerWithheldRange,
 } from "./model.js";
 import {
   foldRecord,
+  numberTerm,
   originTerms,
   pathTerms,
   recordIndexRow,
   recordLabel,
-  resolveTruth,
+  resolveTruths,
   toRecord,
   truthRelations,
   type FoldedRecord,
   type LedgerRecord,
+  type LedgerTruth,
   type TruthGraph,
 } from "./project.js";
-import { eventSubject, withheldAt, type LedgerIndexRow, type LedgerIndexScope, type LedgerStore } from "./store.js";
+import { isUnderstood } from "./schema.js";
+import { eventParents, eventSubject, opaqueSubject, type LedgerIndexRow, type LedgerIndexScope, type LedgerStore } from "./store.js";
 import { tokenize } from "./text.js";
 
 /** Bump when index rows change shape. Stores with an older index rebuild it on open. */
 export const projectionVersion = 1;
+
+/** Finds that decide what a record is must see every match, or replicas could disagree. */
+const everything = 1_000_000;
 
 export interface IndexChange {
   readonly index: readonly LedgerIndexRow[];
@@ -36,21 +42,20 @@ interface ProjectionInput {
   readonly store: LedgerStore;
   /** Events about to be stored. */
   readonly added: readonly LedgerEvent[];
-  /** Ranges about to be withheld. */
-  readonly withheld: readonly LedgerWithheldRange[];
-  /** Stored events those ranges remove. */
+  /** Stored events about to be withheld. */
   readonly removed: readonly LedgerEvent[];
 }
 
 /** Compute the index rows a batch changes, before it is stored. */
 export async function projectBatch(input: ProjectionInput): Promise<IndexChange> {
-  const { store, added, withheld, removed } = input;
+  const { store, added, removed } = input;
   const index: LedgerIndexRow[] = [];
   const unindex: { scope: LedgerIndexScope; id: string }[] = [];
   const addedBySubject = groupBySubject(added);
 
+  const gone = new Set(removed.map(eventId));
   const eventsAbout = async (subject: string): Promise<readonly LedgerEvent[]> => {
-    const stored = (await store.about(subject)).filter((event) => !withheldAt(withheld, event.replica, event.seq));
+    const stored = (await store.about(subject)).filter((event) => !gone.has(eventId(event)));
     return [...stored, ...(addedBySubject.get(subject) ?? [])];
   };
 
@@ -58,11 +63,11 @@ export async function projectBatch(input: ProjectionInput): Promise<IndexChange>
   for (const event of [...removed, ...added]) {
     if (event.body.kind !== "activity") continue;
     const subject = eventSubject(event.body);
-    if (subject) keys.add(subject);
+    if (subject && subject !== opaqueSubject) keys.add(subject);
   }
   for (const event of removed) if (event.body.kind === "activity") unindex.push({ scope: "activity", id: eventId(event) });
   for (const event of added) {
-    if (event.body.kind === "activity" && !eventSubject(event.body)) index.push(activityIndexRow(event));
+    if (event.body.kind === "activity" && eventSubject(event.body) === "") index.push(activityIndexRow(event));
   }
   // Several computers can observe one fact, such as a commit. The earliest is shown.
   for (const key of keys) {
@@ -79,7 +84,7 @@ export async function projectBatch(input: ProjectionInput): Promise<IndexChange>
   const changed = new Set<string>();
   for (const event of [...added, ...removed]) {
     const subject = eventSubject(event.body);
-    if (event.body.kind !== "activity" && event.body.kind !== "erasure") changed.add(subject);
+    if (isRecordId(subject)) changed.add(subject);
   }
   const pending = new Map<string, Set<string>>();
   for (const id of changed) {
@@ -91,7 +96,7 @@ export async function projectBatch(input: ProjectionInput): Promise<IndexChange>
   const graph: TruthGraph = {
     record: fold,
     async sources(id) {
-      const rows = await store.find({ scope: "record", all: [`judges:${id}`], limit: 1_000 });
+      const rows = await store.find({ scope: "record", all: [`judges:${id}`], limit: everything });
       const ids = new Set([...rows.map((row) => row.id), ...(pending.get(id) ?? [])]);
       const records = await Promise.all([...ids].sort().map(fold));
       return records.filter((record): record is FoldedRecord => record !== undefined);
@@ -99,49 +104,67 @@ export async function projectBatch(input: ProjectionInput): Promise<IndexChange>
   };
 
   // A record's truth and label can depend on other records, so changes spread along both.
-  const queue = [...changed].sort();
-  const seen = new Set(queue);
-  const visit = (id: string): void => {
-    if (seen.has(id)) return;
-    seen.add(id);
-    queue.push(id);
-  };
-  for (let position = 0; position < queue.length; position += 1) {
-    const id = queue[position] as string;
+  const before = new Map<string, LedgerRecord | undefined>();
+  const claimed = new Map<string, string[]>();
+  for (const id of changed) {
     const record = await fold(id);
-    const before = await storedRecord(store, id);
-    for (const relation of [...(before?.fields.relations ?? []), ...(record?.fields.relations ?? [])]) {
-      if (truthRelations.includes(relation.type)) visit(relation.target);
-    }
-    if (!record) {
-      if (before) unindex.push({ scope: "record", id });
-      continue;
-    }
-    const claims: FoldedRecord[] = [];
-    if (record.number) {
-      const prefix = record.kind === "receipt" ? "R" : "K";
-      const holders = await store.find({ scope: "record", all: [`number:${prefix}${record.number.value}`], limit: 50 });
-      for (const holder of new Set([...holders.map((row) => row.id), ...changed])) {
-        const other = await fold(holder);
-        if (!other || other.id === id || other.kind !== record.kind || other.number?.value !== record.number.value) continue;
-        claims.push(other);
-        visit(other.id);
+    if (record?.number) push(claimed, numberTerm(record.kind, record.number.value), id);
+  }
+  const claimsOf = async (kind: FoldedRecord["kind"], number: number): Promise<readonly FoldedRecord[]> => {
+    const term = numberTerm(kind, number);
+    const holders = await store.find({ scope: "record", all: [term], limit: everything });
+    const records = await Promise.all([...new Set([...holders.map((row) => row.id), ...(claimed.get(term) ?? [])])].map(fold));
+    return records.filter((record): record is FoldedRecord => record?.kind === kind && record.number?.value === number);
+  };
+  const affected = new Set(changed);
+  for (const queue = [...changed]; queue.length > 0; ) {
+    const id = queue.pop() as string;
+    const record = await fold(id);
+    const stored = await storedRecord(store, id);
+    before.set(id, stored);
+    const related = [...(stored?.fields.relations ?? []), ...(record?.fields.relations ?? [])]
+      .filter((relation) => truthRelations.includes(relation.type))
+      .map((relation) => relation.target);
+    // Taking a number, or giving one up, can change what another record is called.
+    if (changed.has(id)) {
+      const kind = record?.kind ?? stored?.kind;
+      for (const number of new Set([stored?.number, record?.number?.value])) {
+        if (kind && number !== undefined) related.push(...(await claimsOf(kind, number)).map((other) => other.id));
       }
     }
-    index.push(recordIndexRow(toRecord(record, await resolveTruth(record, graph), recordLabel(record, claims))));
+    for (const other of related) {
+      if (affected.has(other)) continue;
+      affected.add(other);
+      queue.push(other);
+    }
+  }
+  const truths = await resolveTruths(affected, graph);
+  for (const id of affected) {
+    const record = await fold(id);
+    const truth = truths.get(id);
+    if (!record || !truth) {
+      if (before.get(id)) unindex.push({ scope: "record", id });
+      continue;
+    }
+    const claims = record.number ? await claimsOf(record.kind, record.number.value) : [];
+    index.push(recordIndexRow(toRecord(record, truth, recordLabel(record, claims))));
   }
   const kept = new Set(index.map((row) => `${row.scope}:${row.id}`));
   return { index, unindex: unindex.filter((row) => !kept.has(`${row.scope}:${row.id}`)) };
 }
 
-/** Compute the whole index from stored events. */
-export async function projectAll(store: LedgerStore, commit: (rows: readonly LedgerIndexRow[]) => Promise<void>): Promise<void> {
+/** Compute the whole index from stored events, reading each event as this version understands it. */
+export async function projectAll(
+  store: LedgerStore,
+  commit: (change: { readonly index?: readonly LedgerIndexRow[]; readonly relabel?: readonly LedgerEvent[] }) => Promise<void>,
+): Promise<void> {
   const records = new Set<string>();
   const keyed = new Map<string, LedgerEvent>();
   await eachEvent(store, async (events) => {
     const rows: LedgerIndexRow[] = [];
     for (const event of events) {
       const subject = eventSubject(event.body);
+      if (subject === opaqueSubject) continue;
       if (event.body.kind !== "activity") {
         if (event.body.kind !== "erasure") records.add(subject);
       } else if (!subject) {
@@ -151,9 +174,9 @@ export async function projectAll(store: LedgerStore, commit: (rows: readonly Led
         if (!shown || event.clock < shown.clock) keyed.set(subject, event);
       }
     }
-    await commit(rows);
+    await commit({ index: rows, relabel: events });
   });
-  await commit([...keyed.values()].map(activityIndexRow));
+  await commit({ index: [...keyed.values()].map(activityIndexRow) });
 
   const folded = new Map<string, FoldedRecord>();
   const sources = new Map<string, FoldedRecord[]>();
@@ -169,16 +192,17 @@ export async function projectAll(store: LedgerStore, commit: (rows: readonly Led
     record: async (id) => folded.get(id),
     sources: async (id) => sources.get(id) ?? [],
   };
+  const truths = await resolveTruths(folded.keys(), graph);
   let rows: LedgerIndexRow[] = [];
   for (const record of folded.values()) {
     const claims = record.number ? (numbers.get(`${record.kind}:${record.number.value}`) ?? []) : [];
-    rows.push(recordIndexRow(toRecord(record, await resolveTruth(record, graph), recordLabel(record, claims))));
+    rows.push(recordIndexRow(toRecord(record, truths.get(record.id) as LedgerTruth, recordLabel(record, claims))));
     if (rows.length >= 200) {
-      await commit(rows);
+      await commit({ index: rows });
       rows = [];
     }
   }
-  await commit(rows);
+  await commit({ index: rows });
 }
 
 export async function eachEvent(
@@ -186,14 +210,23 @@ export async function eachEvent(
   visit: (events: readonly LedgerEvent[]) => Promise<void>,
   pageSize = 500,
 ): Promise<void> {
-  for (const replica of Object.keys(await store.vector())) {
-    for (let after = 0; ; ) {
-      const events = await store.events(replica, after, pageSize);
-      const last = events.at(-1);
-      if (!last) break;
-      await visit(events);
-      after = last.seq;
-    }
+  for (const replica of Object.keys(await store.heads())) await eachEventOf(store, replica, 0, visit, pageSize);
+}
+
+/** Visit one replica's stored events after a sequence number, in order. */
+export async function eachEventOf(
+  store: LedgerStore,
+  replica: string,
+  after: number,
+  visit: (events: readonly LedgerEvent[]) => Promise<void>,
+  pageSize = 500,
+): Promise<void> {
+  for (let position = after; ; ) {
+    const events = await store.events(replica, position, pageSize);
+    const last = events.at(-1);
+    if (!last) return;
+    await visit(events);
+    position = last.seq;
   }
 }
 
@@ -244,19 +277,18 @@ export class ErasureFilter {
     for (const id of erasure.records ?? []) this.records.add(id);
     for (const id of erasure.threads ?? []) this.threads.add(id);
     for (const id of erasure.sessions ?? []) this.sessions.add(id);
-    for (const pattern of erasure.paths ?? []) this.paths.add(pattern);
+    for (const pattern of erasure.activityPaths ?? []) this.paths.add(pattern);
   }
 
   get empty(): boolean {
     return this.records.size + this.threads.size + this.sessions.size + this.paths.size === 0;
   }
 
-  /**
-   * Whether an event must go. Every revision holds the whole record, so once
-   * one revision came from an erased conversation the entire record is erased.
-   */
+  /** Whether an event's own content must go. `erasedDescendants` finds what was built on it. */
   matches({ body }: Pick<LedgerEvent, "body">): boolean {
     if (this.empty || body.kind === "erasure") return false;
+    // A body this version cannot read may still say which conversation it came from.
+    if (!isUnderstood(body)) return this.mentions(body);
     if (body.kind === "activity") {
       if (this.erasedOrigin(body.activity.origin)) return true;
       if (this.paths.size === 0) return false;
@@ -281,11 +313,44 @@ export class ErasureFilter {
       (origin.session !== undefined && this.sessions.has(origin.session))
     );
   }
+
+  private mentions(value: unknown, depth = 0): boolean {
+    if (value === null || typeof value !== "object" || depth > 8) return false;
+    return Object.entries(value).some(
+      ([key, item]) =>
+        (key === "thread" && this.threads.has(String(item))) ||
+        (key === "session" && this.sessions.has(String(item))) ||
+        (key === "record" && this.records.has(String(item))) ||
+        this.mentions(item, depth + 1),
+    );
+  }
 }
 
-/** One range per event; stores join neighbors. */
-export function erasedRanges(events: readonly LedgerEvent[]): readonly LedgerWithheldRange[] {
-  return events.map(({ replica, seq }) => ({ replica, first: seq, last: seq, reason: "erased" as const }));
+/**
+ * Revisions written from erased ones. Each revision holds the whole record, so
+ * whatever an erased revision said can live on in the ones that followed it.
+ * Revisions it was written from do not contain it, and they stay.
+ */
+export async function erasedDescendants(
+  store: LedgerStore,
+  erased: Iterable<string>,
+  arriving: readonly LedgerEvent[] = [],
+): Promise<ReadonlyMap<string, LedgerEvent>> {
+  const waiting = new Map<string, LedgerEvent[]>();
+  for (const event of arriving) for (const parent of eventParents(event.body)) push(waiting, parent, event);
+  const found = new Map<string, LedgerEvent>();
+  const seen = new Set(erased);
+  for (const queue = [...seen]; queue.length > 0; ) {
+    const id = queue.pop() as string;
+    for (const child of [...(await store.children(id)), ...(waiting.get(id) ?? [])]) {
+      const childId = eventId(child);
+      if (seen.has(childId)) continue;
+      seen.add(childId);
+      found.set(childId, child);
+      queue.push(childId);
+    }
+  }
+  return found;
 }
 
 function groupBySubject(events: readonly LedgerEvent[]): ReadonlyMap<string, readonly LedgerEvent[]> {
