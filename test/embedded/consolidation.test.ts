@@ -7,7 +7,7 @@ import { countedChecks } from "../../src/embedded/receipt.js";
 import { LedgerRecorder, type CommitInput } from "../../src/embedded/recorder.js";
 import { maintainLedger } from "../../src/embedded/retention.js";
 import { localTransport, syncLedger } from "../../src/embedded/synchronize.js";
-import { cleanUp, human, openTestLedger, random, visible } from "./support.js";
+import { cleanUp, eventsOf, human, openTestLedger, random, visible } from "./support.js";
 
 const changed = (paths: readonly string[]): readonly LedgerFileChange[] => paths.map((path) => ({ path, kind: "modified", additions: 1 }));
 
@@ -136,7 +136,7 @@ async function simulate(seed: number, coverage: Coverage): Promise<void> {
     } else if (choice < 0.73) {
       const state = pullRequests === 0 || next() < 0.5 ? "open" : "merged";
       if (state === "open") pullRequests += 1;
-      await work.pullRequest({ url: `https://example.com/pull/${pullRequests}`, state, ...(next() < 0.8 ? { branch: "topic" } : {}) });
+      await work.pullRequest({ url: `https://example.com/pull/${pullRequests}`, state, ...(next() < 0.8 ? { branch: "topic", base: "main" } : {}) });
     } else if (choice < 0.8) {
       await write(index);
     } else if (choice < 0.9) {
@@ -223,6 +223,210 @@ async function checkTests(host: Ledger, computers: readonly Ledger[], session: (
   }
 }
 
+interface Task {
+  readonly word: string;
+  readonly files: readonly string[];
+  said?: string;
+  /** Its receipt was changed or erased by a person, so where its words are depends on that. */
+  touched?: boolean;
+}
+
+interface StoryCoverage {
+  tasks: number;
+  split: number;
+  discarded: number;
+  landed: number;
+  pending: number;
+  detached: number;
+  erased: number;
+  kept: number;
+}
+
+/**
+ * One conversation does one task after another on two computers, and explains
+ * each with a word of its own. Every task has its own files, so it is known
+ * where each word belongs however the work was committed: in the receipt that
+ * has most of the task's files. It is also known which commits a merge took to
+ * the main branch, and which words were erased.
+ */
+async function tell(seed: number, coverage: StoryCoverage): Promise<void> {
+  const next = random(seed);
+  const pick = <T>(items: readonly T[]): T => items[Math.floor(next() * items.length)] as T;
+  let time = Date.parse("2026-12-01T10:00:00Z");
+  const now = (): number => time;
+  const host = await openTestLedger({ now });
+  const computers = [await openTestLedger({ now, numbering: false }), await openTestLedger({ now, numbering: false })] as const;
+  const sync = async (): Promise<void> => {
+    for (const ledger of [...computers, ...computers]) await syncLedger(ledger, localTransport(host));
+  };
+  let ledger: Ledger = computers[0];
+  let runs = 0;
+  let work!: LedgerRecorder;
+  const begin = async (): Promise<void> => {
+    if (next() < 0.3) {
+      if (next() < 0.8) await sync();
+      ledger = pick(computers);
+    }
+    runs += 1;
+    work = new LedgerRecorder(ledger, { origin: { actor: { kind: "agent" }, session: "story", run: `run-${runs}`, branch: "topic", computer: "shared", worktree: "checkout" } });
+  };
+  const wait = (): void => void (time += 1_000 + Math.floor(next() * 60_000));
+  const consolidate = (): Promise<unknown> => consolidateSession(ledger, { session: "story", ...(next() < 0.5 ? { activeRun: `run-${runs}` } : {}) });
+
+  const tasks: Task[] = [];
+  const open = new Set<string>();
+  /** What each commit says now, by the hash of its latest version. */
+  const commits: { sha: string; readonly versions: string[]; readonly authoredAt: string; readonly files: string[] }[] = [];
+  const landed = new Set<string>();
+  let shas = 0;
+  let pushed: string | undefined;
+  let pull: { readonly url: string; readonly base: string; open: boolean } | undefined;
+  let pulls = 0;
+  /** Commits whose receipt was erased. Work that is added to them later has none either. */
+  const forgotten = new Set<{ readonly files: readonly string[] }>();
+  const gone = new Set<string>();
+  const uncertain = new Set<string>();
+  const record = (index: number): Promise<unknown> => {
+    const { sha, authoredAt, files } = commits[index]!;
+    return work.commits([{ sha, authoredAt, subject: `Commit ${sha.slice(-2)}`, files: changed(files), parents: [commits[index - 1]?.sha ?? "0".repeat(39)], at: new Date(Math.ceil(time / 1_000) * 1_000).toISOString() }]);
+  };
+  const commit = async (files: readonly string[]): Promise<void> => {
+    if (files.length === 0) return;
+    const sha = (shas += 1).toString(16).padStart(40, "a");
+    commits.push({ sha, versions: [sha], authoredAt: new Date(time).toISOString(), files: [...files] });
+    for (const file of files) open.delete(file);
+    await record(commits.length - 1);
+    time += 1_000;
+  };
+  const explain = async (task: Task): Promise<void> => {
+    wait();
+    task.said = new Date(time).toISOString();
+    await work.explain({ why: [task.word], ...(next() < 0.3 ? { title: `Name ${task.word}` } : {}), ...(next() < 0.2 ? { outcome: "attempted" as const } : {}) });
+  };
+
+  for (let step = 0; step < 16; step += 1) {
+    wait();
+    await begin();
+    const choice = next();
+    if (choice < 0.42) {
+      const task: Task = { word: `because-${seed}-${tasks.length}.`, files: Array.from({ length: 1 + Math.floor(next() * 3) }, (_, index) => `src/task-${tasks.length}/${index}.ts`) };
+      tasks.push(task);
+      await work.request(`Do task ${tasks.length}`);
+      const early = next() < 0.2;
+      if (early) await explain(task);
+      for (const file of task.files) {
+        wait();
+        await work.edit({ files: changed([file]) });
+        open.add(file);
+      }
+      if (next() < 0.3) await consolidate();
+      const now = next();
+      if (now < 0.3 && !early) await explain(task);
+      if (now < 0.5) await commit(task.files);
+      if (now >= 0.3 && !early) await explain(task);
+    } else if (choice < 0.55) {
+      // Whatever is lying around is committed later, and not always together.
+      await commit([...open].filter(() => next() < 0.6));
+    } else if (choice < 0.6 && commits.length > 0 && commits.at(-1)!.sha !== pushed) {
+      const last = commits.at(-1)!;
+      const dropped = last.files.length > 1 && next() < 0.5 ? last.files.pop() : undefined;
+      if (dropped) open.add(dropped);
+      const added = dropped ? undefined : [...open][0];
+      if (added && open.delete(added)) last.files.push(added);
+      last.sha = (shas += 1).toString(16).padStart(40, "a");
+      last.versions.push(last.sha);
+      await record(commits.length - 1);
+    } else if (choice < 0.65) {
+      const task = pick(tasks.length > 0 ? tasks : [undefined]);
+      const files = (task?.files ?? []).filter((file) => open.delete(file));
+      if (files.length > 0) await work.discard(files);
+      if (files.length > 0) coverage.discarded += 1;
+    } else if (choice < 0.77 && commits.length > 0) {
+      pushed = commits.at(-1)!.sha;
+      if (!pull?.open && next() < 0.8) {
+        pull = { url: pull && !pull.open && next() < 0.3 && !landed.size ? pull.url : `https://example.com/pull/${(pulls += 1)}`, base: pick(["main", "main", "develop"]), open: true };
+        await work.pullRequest({ url: pull.url, state: "open", branch: "topic", base: pull.base, head: pushed });
+      }
+    } else if (choice < 0.88 && pull?.open && pushed) {
+      const state = pick(["merged", "merged", "closed"] as const);
+      pull.open = false;
+      const merged = commits.slice(0, commits.findIndex(({ sha }) => sha === pushed) + 1);
+      if (state === "merged" && pull.base === "main") for (const { sha } of merged) landed.add(sha);
+      const squashed = state === "merged" && next() < 0.5 ? { mergeCommit: (shas += 1).toString(16).padStart(40, "e") } : {};
+      await work.pullRequest({ url: pull.url, state, branch: "topic", base: pull.base, head: pushed, ...squashed });
+      if (squashed.mergeCommit) {
+        await new LedgerRecorder(ledger, { origin: { actor: { kind: "agent" }, session: "story", run: `run-${runs}`, branch: pull.base, computer: "shared", worktree: "checkout" } }).commits([
+          { sha: squashed.mergeCommit, subject: "Everything at once", files: changed(merged.flatMap(({ files }) => files)), at: new Date(time).toISOString() },
+        ]);
+      }
+    } else if (choice < 0.9) {
+      await work.commits([{ sha: (shas += 1).toString(16).padStart(40, "f"), subject: "Someone else's", files: changed(["src/elsewhere.ts"]), foreign: true, at: new Date(time).toISOString() }]);
+    } else if (choice < 0.95) {
+      const receipts = (await ledger.records({ kind: "receipt", session: "story", inForce: true, limit: 500 })).items as readonly LedgerReceipt[];
+      const receipt = receipts.length > 0 ? pick(receipts) : undefined;
+      if (!receipt || receipt.conflicts.length > 0) continue;
+      for (const task of tasks) if (task.files.some((file) => receipt.fields.files?.includes(file)) || JSON.stringify(receipt).includes(task.word)) task.touched = true;
+      if (next() < 0.5) {
+        if (!receipt.fields.commits) continue;
+        await ledger.revise(receipt.id, { commits: [] }, { origin: human });
+        coverage.detached += 1;
+      } else {
+        const everything = JSON.stringify((await ledger.records({ limit: 500 })).items);
+        for (const { word, said } of tasks) {
+          if (JSON.stringify(receipt).includes(word)) gone.add(word);
+          // Nobody has read it yet, and it can be about the work that is erased.
+          else if (said && !everything.includes(word)) uncertain.add(word);
+        }
+        for (const made of commits) if (made.versions.some((sha) => receipt.fields.commits?.includes(sha))) forgotten.add(made);
+        await ledger.erase({ records: [receipt.id], reason: "Remove this" });
+        // Whatever was open up to then is not work to report on any more, also what another computer knew of.
+        if (!receipt.fields.commits) for (const task of tasks) if (task.files.some((file) => open.has(file))) task.touched = true;
+        coverage.erased += 1;
+      }
+    } else await sync();
+    if (next() < 0.4) await consolidate();
+  }
+  const settle = async (): Promise<number> => {
+    await sync();
+    for (const computer of computers) {
+      await consolidateSession(computer, { session: "story" });
+      await sync();
+    }
+    return host.store.last();
+  };
+  let last = 0;
+  for (let round = 0; round < 6; round += 1) last = await settle();
+  expect(await settle()).toBe(last);
+
+  const text = JSON.stringify(await eventsOf(host));
+  const holding = (await host.records({ kind: "receipt", inForce: true, limit: 500 })).items as readonly LedgerReceipt[];
+  for (const { word, files, said, touched } of tasks) {
+    if (gone.has(word)) {
+      expect([word, text.includes(word)]).toEqual([word, false]);
+      continue;
+    }
+    if (!said || uncertain.has(word)) continue;
+    const having = holding.filter((receipt) => JSON.stringify(receipt.fields.why ?? []).includes(word));
+    coverage.kept += 1;
+    if (touched || [...forgotten].some((made) => files.some((file) => made.files.includes(file)))) {
+      expect([word, having.length > 0]).toEqual([word, true]);
+      continue;
+    }
+    expect([word, having.length]).toEqual([word, 1]);
+    const share = ({ fields }: LedgerReceipt): number => (fields.outcome === "abandoned" ? 0 : files.filter((file) => fields.files?.includes(file)).length);
+    const shares = holding.map(share);
+    if (shares.filter((count) => count > 0).length > 1) coverage.split += 1;
+    expect([word, share(having[0]!)]).toEqual([word, Math.max(...shares)]);
+  }
+  coverage.tasks += tasks.length;
+  for (const { sha } of commits) {
+    for (const { id, fields } of holding.filter((receipt) => receipt.fields.commits?.includes(sha))) {
+      coverage[landed.has(sha) ? "landed" : "pending"] += 1;
+      expect([id, sha, fields.outcome === "landed"]).toEqual([id, sha, landed.has(sha)]);
+    }
+  }
+}
+
 /** `CONSOLIDATE_SEEDS=1-2000` runs a longer search after a change to consolidation. */
 const [from = 1, to = 120] = (process.env.CONSOLIDATE_SEEDS ?? "").split("-").filter(Boolean).map(Number);
 
@@ -239,6 +443,18 @@ describe("consolidation on several computers", () => {
     const { conflicts, ...rest } = coverage;
     expect(conflicts).toBeGreaterThan(0);
     for (const [name, count] of Object.entries(rest)) expect([name, count > 5]).toEqual([name, true]);
+  });
+
+  it("puts every word with the work it is about, and knows what landed and what was erased", { timeout: 60_000 + (to - from) * 1_000 }, async () => {
+    const coverage: StoryCoverage = { tasks: 0, split: 0, discarded: 0, landed: 0, pending: 0, detached: 0, erased: 0, kept: 0 };
+    for (let seed = from; seed <= to; seed += 1) {
+      await tell(seed, coverage).catch((error: unknown) => {
+        throw new Error(`Story ${seed} differs`, { cause: error });
+      });
+      await cleanUp();
+    }
+    if (process.env.CONSOLIDATE_SEEDS) return void console.log(JSON.stringify(coverage));
+    for (const [name, count] of Object.entries(coverage)) expect([name, count > 5]).toEqual([name, true]);
   });
 });
 

@@ -97,7 +97,7 @@ const activity = z.looseObject({
     })
     .optional(),
   commit: z
-    .looseObject({ sha: idText, subject: shortText, parents: list(idText, 64).optional(), reverts: list(idText, 64).optional(), authoredAt: timeText.optional() })
+    .looseObject({ sha: idText, subject: shortText, parents: list(idText, 64).optional(), reverts: list(idText, 64).optional(), authoredAt: timeText.optional(), foreign: z.boolean().optional() })
     .optional(),
   pullRequest: z
     .looseObject({
@@ -106,9 +106,13 @@ const activity = z.looseObject({
       state: z.enum(["open", "merged", "closed"]),
       title: shortText.optional(),
       branch: shortText.optional(),
+      base: shortText.optional(),
+      head: idText.optional(),
+      mergeCommit: idText.optional(),
     })
     .optional(),
   explanation: z.lazy(() => explanation).optional(),
+  until: timeText.optional(),
   release: z.looseObject({ version: idText, commit: idText.optional(), url: shortText.optional() }).optional(),
   gap: z
     .looseObject({
@@ -121,10 +125,11 @@ const activity = z.looseObject({
 });
 
 const statement = z.looseObject({ text: longText.min(1), basis, evidence: list(idText, 200).optional() });
-const alternative = z.looseObject({ option: longText, reason: longText });
+const source = list(idText, 200).optional();
+const alternative = z.looseObject({ option: longText, reason: longText, evidence: source });
 // A kind of link or evidence that a newer version adds must not hide the rest of a receipt from this one.
-const relation = z.looseObject({ type: idText, target: recordText, note: longText.optional() });
-const followUp = z.looseObject({ text: longText.min(1), done: z.boolean().optional() });
+const relation = z.looseObject({ type: idText, target: recordText, note: longText.optional(), evidence: source });
+const followUp = z.looseObject({ text: longText.min(1), done: z.boolean().optional(), evidence: source });
 const evidence = z.looseObject({
   kind: idText,
   ref: shortText.min(1),

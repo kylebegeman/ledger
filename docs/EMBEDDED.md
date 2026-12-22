@@ -72,18 +72,24 @@ Receipts and knowledge never expire. Neither do releases and gaps.
 
 `consolidateSession` turns activity into receipts without a model. Each commit
 is one change, and what a conversation has not committed yet is one more. When a
-commit takes all of that, its receipt becomes the commit's. Running it again
-updates the same receipts.
+commit takes most of that, its receipt becomes the commit's, and the rest gets a
+new one. Running it again updates the same receipts.
 
 A change keeps its receipt while Git moves it around:
 
 - An amended or rebased commit is a new version of the same change. Git's author
   date says so, which `readCommits` records as `authoredAt`.
-- It has landed once any version is seen on a landed branch, by anyone, or a pull
-  request from its own branch is merged. Give `pullRequest` its `branch`. Without
-  one, Ledger does not guess whose it is.
+- It has landed once any version is seen on a landed branch, by anyone, or once a
+  pull request took it there. Give `pullRequest` the `branch` it comes from, the
+  `base` it goes into, and its `head`, the last commit that was pushed, which
+  `pushedHead` finds. A commit that was made later or never pushed has not landed,
+  and neither has one that went into another branch. Without a `branch` and a
+  `base`, Ledger does not guess. Give the commit that merging made as
+  `mergeCommit`, so it is not taken for more work.
 - A commit that somebody else makes in the same checkout takes the conversation's
   changes too. Put the checkout into `origin.worktree` for that.
+- A commit that somebody else wrote, and that was only pulled or rebased here, is
+  nobody's work in this history. `readCommits` marks it as `foreign`.
 - A file that was added and removed again is no longer part of it, and a renamed
   one goes on under its new name.
 - `settleCheckout` compares what is still open with Git. It finds commits made on
@@ -102,11 +108,24 @@ the receipt of the change its run was busy with at that moment, once. Pass
 `activeRun` while a run's work is not all recorded yet, and its explanations
 wait. `annotateReceipt` adds to a particular receipt at any time.
 
+An explanation is about what its run edited since it last explained or committed
+something. When that work is committed in parts, the words go with most of its
+files. Each statement names the explanation it came from in its own `evidence`,
+so it can move, and what somebody changed or removed in between stays that way.
+A run that edited nothing can still say something about the last change, unless
+it gives it a `title`: that is then about something else, and gets a receipt of
+its own. So do words that a receipt has no room for.
+
+The `title` of the latest explanation names the receipt. An `outcome` holds until
+the work goes on or lands, so a first try called attempted is completed once
+somebody finishes it.
+
 A title, outcome, request, or list of files or areas that somebody writes is
 theirs from then on. The receipt names those fields in `authored`, and
 consolidation leaves them alone. There is one exception: work that somebody
 called finished can still land. Pass `authored: []` to `revise` to hand the
-fields back.
+fields back. When somebody takes a commit out of a receipt, that commit gets one
+of its own.
 
 ### When a check counts
 
@@ -309,9 +328,12 @@ erased conversation, the revisions written after it go too. Earlier ones stay.
 such a file keep its name, and `records` erases those.
 
 Erasing a receipt also erases the request and the explanations it was made from,
-and the receipts it absorbed, which hold the same words. Its edits and commands
-stay in the activity. Consolidation does not write it again, and a commit made
-later from the same files gets a receipt of its own.
+the receipts it absorbed, which hold the same words, and what was explained
+during its work and is in no receipt yet. Whatever another receipt took over
+from it, or from an erased conversation, goes from there as well. Its edits and
+commands stay in the activity. Consolidation does not write it again. What is
+explained or edited later is kept, and a commit made later from the same files
+gets a receipt of its own.
 
 `events` erases single events by id.
 

@@ -258,10 +258,11 @@ function mergeLists(base: readonly unknown[] | undefined, sides: readonly (reado
   return [...merged.values()];
 }
 
-/** Statements and follow-ups are the same item when their text matches, whatever else changed. */
+/** Statements and follow-ups are the same item when their text matches, and activity when its id does, whatever else changed. */
 function listKey(item: unknown): string {
-  if (item !== null && typeof item === "object" && "text" in item) {
-    return `text:${String((item as { readonly text: unknown }).text)}`;
+  if (item !== null && typeof item === "object") {
+    if ("text" in item) return `text:${String(item.text)}`;
+    if ("kind" in item && item.kind === "activity" && "ref" in item) return `activity:${String(item.ref)}`;
   }
   return canonicalJson(item);
 }

@@ -41,7 +41,7 @@ import {
   type LedgerRecord,
   type TruthGraph,
 } from "./project.js";
-import { authoredFields, isConsolidator, receiptIds, withAuthored } from "./receipt.js";
+import { authoredFields, consolidator, isConsolidator, receiptIds, withAuthored } from "./receipt.js";
 import { redactSecrets } from "./redact.js";
 import { isUnderstood, maxAnswers, maxBlobBytes, maxEventBlobBytes, maxEventBytes, maxParents, maxRecordNumber, parseEventBody } from "./schema.js";
 import {
@@ -99,6 +99,8 @@ export interface LedgerActivityQuery {
   readonly run?: string;
   /** Activity in this checkout. */
   readonly worktree?: string;
+  /** What happened to the pull request with this address. */
+  readonly pullRequest?: string;
   readonly text?: string;
   readonly since?: string;
   readonly until?: string;
@@ -189,6 +191,8 @@ const identityKeys = new Set([
   "record", "target", "parents", "answers", "reverts", "patch", "output", "activity", "sha", "commit", "commits", "thread", "session", "run", "kind", "events",
 ]);
 const maxNumberJump = 10_000;
+/** Most records or events one erasure names. */
+const maxErasedIds = 2_000;
 /** Set when removed text may still be in the file. */
 const scrubKey = "scrub";
 /** Activity recorded before this clock has expired here. */
@@ -499,6 +503,7 @@ export class Ledger {
     const head = heads.at(-1);
     if (head?.body.kind !== record.kind) return record;
     const fields = await this.withRealEvidence(this.sanitize({ ...head.body.fields, ...patch, origin: record.fields.origin } as LedgerRecordFields), record.fields);
+    if (canonicalJson(fields) === canonicalJson(head.body.fields)) return record;
     await this.write([{ body: { kind: record.kind, record: record.id, parents: [head.id], fields, by: options.origin } as LedgerEventBody, at: options.at }]);
     return this.require(record.id);
   }
@@ -571,24 +576,32 @@ export class Ledger {
    * first that the host allows it.
    *
    * A receipt goes with everything that would bring its words back: the request
-   * and the explanations it was made from, the receipts it absorbed, and the
-   * ones that consolidation would write for the same commits.
+   * and the explanations it was made from, what was explained about its work and
+   * is in no receipt yet, the receipts it absorbed, and the ones that
+   * consolidation would write for the same commits. What other receipts took over
+   * from it goes from those as well.
    */
   async erase(selected: LedgerErasure): Promise<{ readonly events: number; readonly records: readonly string[] }> {
     const result = await this.transact(async () => {
       const receipts = await this.absorbedWith(selected.records ?? []);
-      const erasure = await this.withSources(selected, receipts);
+      const erasures = inParts(await this.withSources({ ...selected, records: await this.recordsFrom(selected) }, receipts));
       const filter = new ErasureFilter();
-      filter.add(erasure);
+      for (const erasure of erasures) filter.add(erasure);
       if (filter.empty) throw new LedgerError("invalid-argument", "Nothing was selected to erase");
       const events = await this.collect(filter);
       // What was not committed when its receipt was erased is not work to report on any more.
-      const discards = receipts.flatMap(({ fields: { files = [], commits = [], origin } }): readonly BodyInput[] =>
-        commits.length === 0 && files.length > 0 && origin.session !== undefined
-          ? [{ body: { kind: "activity", activity: { type: "discard", summary: "Erased the receipt of uncommitted work", basis: "observed", origin, files: files.map((path) => ({ path, kind: "modified" })) } } }]
-          : [],
-      );
-      await this.write([{ body: { kind: "erasure", erasure } }, ...discards.filter(({ body }) => !filter.matches({ body }))], new Map(), events);
+      const discards = receipts.flatMap(({ fields, truth }): readonly BodyInput[] => {
+        const { files = [], origin: { thread, session } } = fields;
+        // The work of one that was absorbed is in the other one, and one that somebody took the commits out of was committed.
+        const open = truth.status !== "superseded" && !fields.commits?.length && !fields.authored?.includes("commits");
+        if (!open || files.length === 0 || session === undefined) return [];
+        // It must not say what the receipt was about. A conversation has one for everything it did not commit, so the time
+        // it went up to is enough. What was done since then is other work.
+        const until = fields.completedAt === undefined ? {} : { until: fields.completedAt };
+        const activity: LedgerActivity = { type: "discard", ...until, summary: "Erased the receipt of uncommitted work", basis: "observed", origin: { ...consolidator, ...(thread === undefined ? {} : { thread }), session } };
+        return [{ body: { kind: "activity", activity } }];
+      });
+      await this.write([...erasures.map((erasure) => ({ body: { kind: "erasure" as const, erasure } })), ...discards.filter(({ body }) => !filter.matches({ body }))], new Map(), events);
       const touched = new Set(events.map((event) => eventSubject(event.body)).filter(isRecordId));
       const records: string[] = [];
       for (const id of [...touched].sort()) if (!(await storedRecord(this.store, id))) records.push(id);
@@ -598,7 +611,25 @@ export class Ledger {
     return result;
   }
 
-  /** These receipts, with the ones they absorbed and the ones that absorbed them. */
+  /** The records of the conversations an erasure names. Others can have taken their words over. */
+  private async recordsFrom({ records = [], sessions = [], threads = [] }: LedgerErasure): Promise<readonly string[]> {
+    const ids = new Set(records);
+    for (const query of [...sessions.map((session) => ({ session })), ...threads.map((thread) => ({ thread }))]) {
+      await this.eachRecord(query, ({ id }) => ids.add(id));
+    }
+    return [...ids];
+  }
+
+  private async eachRecord(query: LedgerRecordQuery, use: (record: LedgerRecord) => void): Promise<void> {
+    for (let cursor: string | undefined; ; ) {
+      const { items, next } = await this.records({ ...query, limit: maxLimit, ...(cursor === undefined ? {} : { cursor }) });
+      items.forEach(use);
+      if (next === undefined) return;
+      cursor = next;
+    }
+  }
+
+  /** These receipts, with the ones they absorbed. */
   private async absorbedWith(ids: readonly string[]): Promise<readonly LedgerReceipt[]> {
     const found = new Map<string, LedgerReceipt>();
     for (const queue = [...ids]; queue.length > 0; ) {
@@ -607,14 +638,11 @@ export class Ledger {
       if (record?.kind !== "receipt") continue;
       found.set(id, record);
       queue.push(...(record.fields.relations ?? []).flatMap((relation) => (relation.type === "absorbs" ? [relation.target] : [])));
-      const others = await this.docs({ scope: "record", all: [`judges:${id}`], limit: maxLimit });
-      queue.push(...others.filter((other) => other.fields.relations?.some((relation) => relation.type === "absorbs" && relation.target === id)).map((other) => other.id));
     }
     return [...found.values()];
   }
 
   private async withSources(erasure: LedgerErasure, receipts: readonly LedgerReceipt[]): Promise<LedgerErasure> {
-    if (receipts.length === 0) return erasure;
     const records = new Set(erasure.records);
     const events = new Set(erasure.events);
     for (const { id, fields } of receipts) {
@@ -627,8 +655,22 @@ export class Ledger {
         const type = kind === "activity" ? (await this.activityById(ref))?.activity.type : undefined;
         if (type === "request" || type === "note") events.add(ref);
       }
+      for (const note of await this.unwrittenAbout(fields)) events.add(note);
     }
-    return { ...erasure, records: [...records].slice(0, 2_000), ...(events.size > 0 ? { events: [...events].slice(0, 2_000) } : {}) };
+    return { ...erasure, records: [...records], events: [...events] };
+  }
+
+  /** What a conversation explained while it did the work of a receipt, and that no receipt says yet. */
+  private async unwrittenAbout(fields: LedgerReceiptFields): Promise<readonly string[]> {
+    const { origin: { session }, startedAt } = fields;
+    if (session === undefined || startedAt === undefined) return [];
+    // Nobody has read what was explained since the receipt of open work was written, and it can be about the same.
+    const until = fields.commits?.length || fields.outcome === "abandoned" ? fields.completedAt : undefined;
+    const during = { session, types: ["note"] as const, since: startedAt, ...(until === undefined ? {} : { until }) };
+    const written = new Set<string>();
+    await this.eachRecord({ kind: "receipt", session }, ({ fields }) => fields.evidence?.forEach(({ ref }) => written.add(ref)));
+    const found = (await this.activity({ ...during, limit: maxLimit })).items;
+    return found.flatMap((item) => (item.activity.explanation && !written.has(item.id) ? [item.id] : []));
   }
 
   /** @internal Clear what this process removed, once its change is stored. */
@@ -714,6 +756,7 @@ export class Ledger {
       ...(query.session ? [`session:${query.session}`] : []),
       ...(query.run ? [`run:${query.run}`] : []),
       ...(query.worktree ? [`worktree:${query.worktree}`] : []),
+      ...(query.pullRequest ? [`pull-request:${query.pullRequest}`] : []),
     ];
     const choices = [
       (query.types ?? []).map((type) => `type:${type}`),
@@ -1081,6 +1124,16 @@ export class Ledger {
 /** The named fields, with undefined for the ones that are not there. */
 function pick<T extends object>(value: T, names: readonly string[]): Partial<T> {
   return Object.fromEntries(names.map((name) => [name, (value as Readonly<Record<string, unknown>>)[name]])) as Partial<T>;
+}
+
+/** One erasure names a limited number of ids, so a large one is written as several. */
+function inParts({ records = [], events = [], ...rest }: LedgerErasure): readonly LedgerErasure[] {
+  const parts: LedgerErasure[] = [];
+  for (let from = 0; from === 0 || from < Math.max(records.length, events.length); from += maxErasedIds) {
+    const some = { records: records.slice(from, from + maxErasedIds), events: events.slice(from, from + maxErasedIds) };
+    parts.push({ ...(from === 0 ? rest : { reason: rest.reason }), ...(some.records.length > 0 ? { records: some.records } : {}), ...(some.events.length > 0 ? { events: some.events } : {}) });
+  }
+  return parts;
 }
 
 function readCursor(cursor: string): { readonly clock: string; readonly id: string } {

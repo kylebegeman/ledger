@@ -38,6 +38,8 @@ export interface CommitInput {
   readonly at?: string;
   /** Git's author date, which survives amending and rebasing. */
   readonly authoredAt?: string;
+  /** Somebody else wrote it. */
+  readonly foreign?: boolean;
 }
 
 const maxCommandText = 2_000;
@@ -116,6 +118,7 @@ export class LedgerRecorder {
             ...(commit.parents ? { parents: commit.parents } : {}),
             ...(commit.reverts?.length ? { reverts: commit.reverts } : {}),
             ...(commit.authoredAt ? { authoredAt: new Date(commit.authoredAt).toISOString() } : {}),
+            ...(commit.foreign ? { foreign: true } : {}),
           },
           ...(commit.files ? spreadFiles(filterFiles(commit.files.map(withPlainPath), this.options.policy)) : {}),
         }),
@@ -124,14 +127,19 @@ export class LedgerRecorder {
     );
   }
 
+  /** Record that a pull request was opened, merged, closed, or opened again. Hearing the same twice records nothing. */
   async pullRequest(input: NonNullable<LedgerActivity["pullRequest"]> & { readonly at?: string }): Promise<string | undefined> {
     const { at, ...pullRequest } = input;
+    const { session } = this.options.origin;
+    const [last] = (await this.ledger.activity({ pullRequest: this.ledger.sanitize(pullRequest.url), ...(session === undefined ? {} : { session }), limit: 1 })).items;
+    if (last?.activity.pullRequest?.state === pullRequest.state) return last.id;
     return this.record(
       {
         type: "pull-request",
         summary: this.short(`${pullRequest.state === "open" ? "Opened" : pullRequest.state === "merged" ? "Merged" : "Closed"} ${pullRequest.title ?? pullRequest.url}`, 1_000),
         basis: "observed",
-        key: `pull-request:${pullRequest.url}:${pullRequest.state}`,
+        // Each step names the one before, so two computers that saw the same steps record the same facts.
+        key: `pull-request:${pullRequest.url}:${pullRequest.state}${last ? `:${last.id}` : ""}`,
         pullRequest,
       },
       at,

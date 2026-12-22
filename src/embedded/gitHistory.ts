@@ -73,16 +73,44 @@ async function describeCommits(root: string, wanted: readonly string[], firstPar
     "--raw",
     "--numstat",
     "--abbrev=40",
-    "--format=%x1e%H%x1f%P%x1f%cI%x1f%aI%x1f%s%x1f%b%x1d",
+    "--format=%x1e%H%x1f%P%x1f%cI%x1f%aI%x1f%ae%x1f%s%x1f%b%x1d",
     ...wanted,
     "--",
   ]);
-  return output.split("\x1e").slice(1).map(parseCommit);
+  const authors = await ownAuthors(root);
+  return output.split("\x1e").slice(1).map((text) => parseCommit(text, authors));
 }
 
-function parseCommit(text: string): CommitInput {
+/** What Git notes when a commit is made in a checkout, and not when one is fetched or checked out, or when a rebase begins on one. */
+const madeHere = /^(?:commit|cherry-pick|revert|rebase(?!.*(?:\((?:start|finish|abort)\)|finished|: checkout )))\b/;
+/** A commit of something new. Amending and rebasing keep the author of what they change. */
+const writtenHere = /^commit(?: \((?:initial|merge)\))?:/;
+
+interface MadeCommit {
+  readonly sha: string;
+  readonly author: string;
+  /** What Git did, such as `commit` or `rebase (pick)`. */
+  readonly action: string;
+}
+
+/** Commits that were made in this checkout, latest first, whatever branch they were on. */
+async function madeCommits(root: string, since?: string): Promise<readonly MadeCommit[]> {
+  const log = await tryGit(root, ["log", "-g", "-n", "2000", ...(since ? [`--since=${since}`] : []), "--format=%H%x1f%ae%x1f%gs", "HEAD", "--"]);
+  return (log ?? "").split("\n").flatMap((line) => {
+    const [sha = "", author = "", action = ""] = line.split("\x1f");
+    return madeHere.test(action) ? [{ sha, author: author.toLowerCase(), action }] : [];
+  });
+}
+
+/** Who commits in this checkout: the configured address, and any other that something new was committed with here. */
+async function ownAuthors(root: string): Promise<ReadonlySet<string>> {
+  const configured = [(await tryGit(root, ["config", "user.email"]))?.trim(), process.env.GIT_AUTHOR_EMAIL].flatMap((email) => (email ? [email.toLowerCase()] : []));
+  return new Set([...configured, ...(await madeCommits(root)).flatMap(({ author, action }) => (writtenHere.test(action) ? [author] : []))]);
+}
+
+function parseCommit(text: string, authors: ReadonlySet<string>): CommitInput {
   const end = text.indexOf("\x1d");
-  const [sha = "", parents = "", at = "", authoredAt = "", subject = "", body = ""] = text.slice(0, end).split("\x1f");
+  const [sha = "", parents = "", at = "", authoredAt = "", author = "", subject = "", body = ""] = text.slice(0, end).split("\x1f");
   const files = new Map<string, LedgerFileChange>();
   for (const line of text.slice(end + 1).split("\n")) {
     const raw = /^:\d+ \d+ [0-9a-f]+ [0-9a-f]+ ([A-Z])\d*\t(.+)$/.exec(line);
@@ -102,6 +130,7 @@ function parseCommit(text: string): CommitInput {
     subject: subject || sha.slice(0, 12),
     at,
     ...(authoredAt ? { authoredAt } : {}),
+    ...(authors.size > 0 && !authors.has(author.toLowerCase()) ? { foreign: true } : {}),
     parents: parents.split(" ").filter(Boolean),
     files: [...files.values()],
     ...(reverts.length > 0 ? { reverts } : {}),
@@ -198,8 +227,6 @@ export async function resumeCapture(ledger: Ledger, target: CaptureTarget): Prom
 }
 
 const pathsAtOnce = 200;
-/** What Git notes when a commit is made in a checkout, and not when one is fetched or checked out. */
-const madeHere = /^(?:commit|cherry-pick|revert|rebase)\b/;
 
 export interface SettleResult {
   /** Commits that were made here and that nobody had recorded. */
@@ -223,9 +250,7 @@ export async function settleCheckout(ledger: Ledger, target: Pick<CaptureTarget,
   const clean = await unchangedFiles(root, paths);
   if (clean.length === 0) return nothing;
   const recorderFor = (origin: LedgerOrigin): LedgerRecorder => new LedgerRecorder(ledger, { origin, ...(target.policy ? { policy: target.policy } : {}) });
-  // The log of a checkout names every commit made in it, whatever branch it was on.
-  const log = await tryGit(root, ["log", "-g", "-n", "500", `--since=${new Date(Date.parse(since) - 1_000).toISOString()}`, "--format=%H%x1f%gs", "HEAD", "--"]);
-  const made = [...new Set((log ?? "").split("\n").flatMap((line) => (madeHere.test(line.slice(line.indexOf("\x1f") + 1)) ? [line.slice(0, line.indexOf("\x1f"))] : [])))].reverse();
+  const made = [...new Set((await madeCommits(root, new Date(Date.parse(since) - 1_000).toISOString())).map(({ sha }) => sha))].reverse();
   const missing: string[] = [];
   for (const sha of made) if ((await ledger.store.named(`key:commit:${sha}`, 1)).length === 0) missing.push(sha);
   let commits = 0;
@@ -236,10 +261,19 @@ export async function settleCheckout(ledger: Ledger, target: Pick<CaptureTarget,
     await recorderFor({ ...origin, ...(branch ? { branch } : {}) }).commits([commit]);
     commits += 1;
   }
-  const left = new Set((await uncommittedFiles(ledger, target.origin)).paths);
-  const gone = clean.filter((file) => left.has(file));
-  if (gone.length > 0) await recorderFor(target.origin).discard(gone);
+  const { paths: left, until = "" } = await uncommittedFiles(ledger, target.origin);
+  const gone = clean.filter((file) => left.includes(file));
+  // Edits can be dated later than now, by whatever saved them.
+  const now = new Date(ledger.now()).toISOString();
+  if (gone.length > 0) await recorderFor(target.origin).discard(gone, { at: until > now ? until : now });
   return { commits, discarded: gone.length };
+}
+
+/** The last commit of a branch that was pushed from this checkout or fetched into it, for `pullRequest`. */
+export async function pushedHead(root: string, branch: string): Promise<string | undefined> {
+  const listed = await tryGit(root, ["for-each-ref", "--count=1", "--sort=-committerdate", "--format=%(objectname)", `refs/remotes/*/${branch.replace(/[*?[\]\\]/g, "")}`]);
+  const head = listed?.trim() ?? "";
+  return commitPattern.test(head) ? head : undefined;
 }
 
 /** Which of these files have no changes that a commit would take. Ignored ones never get into a commit, so they say nothing. */

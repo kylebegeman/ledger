@@ -18,6 +18,14 @@ export const receiptIds = {
   open: (session: string, activity: string): string => stableId("rcp", ["session", session, "activity", activity]),
 };
 
+/** Marks evidence whose words are in the receipt: an explanation, and the one that named it. */
+export const explanationMark = "explanation";
+export const titleMark = "explanation, title";
+
+export function isExplanation(note: string | undefined): boolean {
+  return note === explanationMark || note === titleMark;
+}
+
 /** What consolidation works out from activity, and works out again when there is more. */
 const derivedFields = ["title", "outcome", "request", "areas", "files", "moreFiles", "symbols"] as const;
 /** Lists it only adds to. */
