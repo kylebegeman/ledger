@@ -16,6 +16,7 @@ import {
   type LedgerStatement,
 } from "./model.js";
 import type { LedgerKnowledge, LedgerReceipt, LedgerRecord } from "./project.js";
+import { observedStatements } from "./receipt.js";
 import { clip } from "./text.js";
 
 export interface ImportRepositoryOptions {
@@ -156,7 +157,7 @@ function sharedFields(record: NormalizedLedgerDocument, ids: ReadonlyMap<string,
     symbols: record.symbols,
     docs: record.docs,
     tags: [...record.tags.filter((tag) => !tag.startsWith(idTag)), `ledger:${record.id}`],
-    relations: [...new Map(relations.map((relation) => [`${relation.type}:${relation.target}`, relation])).values()],
+    relations: [...new Map(relations.map((relation) => [`${relation.type}:${relation.target}`, relation])).values()].slice(0, 200),
     evidence: [{ kind: "git", ref: record.path }],
     origin,
   };
@@ -268,7 +269,7 @@ function receiptSections(record: LedgerReceipt): readonly (readonly [string, str
   const bullets = (items: readonly string[]): string => items.map((item) => `- ${item.replace(/\s*\n\s*/g, " ")}`).join("\n");
   const texts = (items: readonly LedgerStatement[] | undefined): readonly string[] => (items ?? []).map(sourced);
   return [
-    ["Summary", texts(fields.summary).join("\n\n") || fields.title],
+    ["Summary", texts([...(fields.summary ?? []), ...observedStatements(fields)]).join("\n\n") || fields.title],
     ["Why", [...texts(fields.why), ...texts(fields.decisions), ...(fields.alternatives ?? []).map((item) => `Rejected ${item.option}: ${item.reason}`)].join("\n\n") || (fields.request ? `Requested: ${fields.request}` : "Not recorded.")],
     ["Changed Files", bullets((fields.files ?? []).slice(0, 200).map((file) => `\`${file}\``)) || "No files recorded."],
     ["Behavior And UX Impact", "Not recorded."],
