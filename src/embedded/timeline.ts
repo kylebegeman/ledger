@@ -133,6 +133,12 @@ export class Timeline {
     }
   }
 
+  /** Position of a commit, or the end when it is not here. */
+  madeAt(sha: string): number {
+    const commit = this.commits.get(sha);
+    return commit ? this.at(commit) : this.items.length;
+  }
+
   at(item: LedgerActivityRecord): number {
     return this.position.get(item.id) ?? 0;
   }
