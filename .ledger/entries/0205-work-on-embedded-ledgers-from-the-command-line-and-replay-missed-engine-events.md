@@ -37,6 +37,7 @@ decisions:
   - "D010"
 related:
   - "0204"
+release: "v0.9.6"
 ---
 
 # 0205: Work on embedded Ledgers from the command line and replay missed engine events
