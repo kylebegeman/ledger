@@ -270,7 +270,8 @@ async function observedFields(
     }),
   );
 
-  const summary: LedgerStatement[] = [{ text: describeChange(unit), basis: "observed", evidence: unit.edits.slice(-20).map((edit) => edit.id) }];
+  const evidence = [...unit.edits.slice(-20), ...(unit.commit ? [unit.commit] : [])].map((item) => item.id);
+  const summary: LedgerStatement[] = [{ text: describeChange(unit), basis: "observed", evidence }];
   for (const passed of latest.values()) {
     if (passed.activity.command?.outcome !== "passed") continue;
     const failed = checks.filter(
