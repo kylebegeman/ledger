@@ -5,7 +5,7 @@ import { describe, expect, it } from "vitest";
 import { buildHandoff } from "../../src/embedded/briefing.js";
 import { annotateReceipt, consolidateSession } from "../../src/embedded/consolidate.js";
 import { applyPage, readPage } from "../../src/embedded/exchange.js";
-import { checkpointCapture, readCommits, resumeCapture } from "../../src/embedded/gitHistory.js";
+import { checkpointCapture, readCommits, resumeCapture, settleCheckout } from "../../src/embedded/gitHistory.js";
 import type { Ledger } from "../../src/embedded/ledger.js";
 import type { LedgerExplanation, LedgerFileChange } from "../../src/embedded/model.js";
 import { classifyCommand, classifyPath } from "../../src/embedded/policy.js";
@@ -1280,6 +1280,45 @@ describe("catching up from Git", { timeout: 30_000 }, () => {
     for (const name of ["a", "b", "c", "d"]) await commit(name);
     expect(await resumeCapture(ledger, { ...target, watched: true, maxCommits: 3 })).toEqual({ commits: 3, gap: "bulk-import" });
     expect((await ledger.activity({ types: ["gap"] })).items[0]?.activity.summary).toBe("1 older commit arrived at once and was left out. Git still has the full history.");
+  });
+
+  it("tells changes that were undone from those that were committed on another branch", async () => {
+    const { root, git, write } = await repository();
+    for (const name of ["undone", "elsewhere", "open", "later"]) await write(`src/${name}.ts`, "one\n");
+    await write(".gitignore", "local.txt\ndist/\n");
+    git("add", ".");
+    execFileSync("git", ["-c", "user.name=Sam", "-c", "user.email=sam@example.com", "commit", "-qm", "First"], { cwd: root, env: { ...process.env, GIT_COMMITTER_DATE: "2026-01-01T00:00:00Z" } });
+    const time = new TestTime(Math.floor(Date.now() / 1_000) * 1_000 - 60_000);
+    const ledger = await openTestLedger({ now: time.now });
+    const origin = { ...agent, worktree: "here" };
+    const target = { root, checkout: "here", origin: { ...human, computer: agent.computer!, worktree: "here" } };
+    await resumeCapture(ledger, target);
+    const recorder = new LedgerRecorder(ledger, { origin });
+    await recorder.request("Try a few things");
+    const change = async (kind: LedgerFileChange["kind"], ...names: readonly string[]): Promise<void> => {
+      for (const name of names) await write(name, `two ${kind}\n`);
+      await recorder.edit({ files: names.map((file) => ({ path: file, kind })) });
+      time.advance(1_000);
+    };
+    await change("modified", "src/undone.ts", "src/elsewhere.ts", "src/open.ts");
+    await change("added", "src/new file.ts", "local.txt", "dist/built.js");
+    git("switch", "-qc", "topic");
+    git("add", "src/elsewhere.ts"); git("commit", "-qm", "On a topic branch");
+    git("switch", "-q", "main");
+    git("checkout", "-q", "--", "src/undone.ts");
+    // Only main is looked at to catch up, so nobody has heard of the commit on the other branch.
+    expect(await resumeCapture(ledger, { ...target, watched: true })).toEqual({ commits: 0 });
+    expect(await settleCheckout(ledger, { root, origin })).toEqual({ commits: 1, discarded: 1 });
+    expect(await settleCheckout(ledger, { root, origin })).toEqual({ commits: 0, discarded: 0 });
+    const receipts = await consolidateSession(ledger, { session: "session-1" });
+    expect(receipts.map(({ fields }) => [fields.title, fields.outcome, fields.files])).toEqual([
+      ["On a topic branch", "completed", ["src/elsewhere.ts"]],
+      ["Try a few things", "attempted", ["dist/built.js", "local.txt", "src/new file.ts", "src/open.ts"]],
+    ]);
+    expect((await ledger.activity({ types: ["commit"] })).items[0]?.activity.origin.branch).toBe("topic");
+    // It says nothing about a folder without Git, or about edits in another checkout.
+    expect(await settleCheckout(ledger, { root: path.dirname(root), origin })).toEqual({ commits: 0, discarded: 0 });
+    expect(await settleCheckout(ledger, { root, origin: { ...origin, worktree: "there" } })).toEqual({ commits: 0, discarded: 0 });
   });
 
   it("does not pass a revision through as an option", async () => {
