@@ -212,6 +212,10 @@ Records have global ids. Labels such as `R12` are for people. If two computers
 hand out one number while offline, the earlier claim keeps it and the other
 gets a suffix.
 
+`setSetting` stores a choice that every replica should follow, such as which
+paths to leave out. The application gives it meaning. Erasing a conversation
+does not undo settings made in it.
+
 ## Erasing
 
 `erase` removes conversations, sessions, or records here and on every replica

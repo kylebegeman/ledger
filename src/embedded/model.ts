@@ -299,6 +299,14 @@ export type LedgerEventBody =
     }
   | { readonly kind: "assessment"; readonly assessment: LedgerAssessment }
   | { readonly kind: "number"; readonly record: string; readonly number: number }
+  | {
+      /** A choice every replica follows, such as what to leave out. The host gives it meaning. */
+      readonly kind: "setting";
+      readonly name: string;
+      readonly value: unknown;
+      readonly by: LedgerOrigin;
+      readonly answers?: readonly string[];
+    }
   | { readonly kind: "erasure"; readonly erasure: LedgerErasure };
 
 /** One line of a replica's log. `replica` and `seq` identify it everywhere. */
