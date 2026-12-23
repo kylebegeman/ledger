@@ -185,7 +185,8 @@ A record's `truth` says whether it still holds: `confirmed`, `unverified`,
 `openLedger` takes a `LedgerStore`. Three are included:
 
 - `openSqliteStore`: one SQLite file through Node's built-in driver, with
-  full-text search. Use this one for real histories.
+  full-text search. Use this one for real histories. It needs Node 22.16 or
+  newer, the first Node 22 release whose driver includes FTS5.
 - `openFileStore`: a readable JSON Lines journal, for small histories and tools
   without SQLite. Each line has a checksum. It is loaded into memory.
 - `MemoryLedgerStore`: for tests and previews.

@@ -19,7 +19,7 @@ Ledger turns Markdown receipts into context for coding agents and a browsable hi
 
 ### [Explore the live example](https://kylebegeman.github.io/ledger/)
 
-[Quick start](#quick-start) · [How it works](#how-it-works) · [The reader](#the-reader) · [In CI](#in-ci) · [Documentation](#documentation)
+[Quick start](#quick-start) · [How it works](#how-it-works) · [The reader](#the-reader) · [In CI](#in-ci) · [Agents and tools](#for-agents-and-tools) · [Embed it](#inside-your-own-application) · [Documentation](#documentation)
 
 </div>
 
@@ -56,6 +56,10 @@ The next person or agent can read that context before touching the file.
 - **Own the history.** Plain Markdown under `.ledger/`, committed with your
   code. No account or hosted service required. Your durable guides stay in `docs/`.
 
+Building an editor, an agent runner, or a build service? Ledger can also
+[run inside your application](#inside-your-own-application), with its own
+storage and sync between computers.
+
 ## Quick start
 
 Requires **Node 22 or newer**. From the root of an existing Node project:
@@ -72,11 +76,18 @@ npx ledger agents --write
 repository, and leaves your hand-written docs in place. For a new project
 with a docs scaffold, use `npx ledger init --with-docs` instead.
 
+Review the inferred settings in `.ledger/config.yaml`, then commit `.ledger/`
+with the hook settings, skill, and agent instructions these commands wrote.
+`adopt` already added the derived files to `.gitignore`.
+
 Start a new agent session and work as usual. Open the growing history with:
 
 ```bash
 npx ledger serve --watch
 ```
+
+If something looks off, `npx ledger doctor` checks the setup, including the
+hooks. `npx ledger doctor --fix` rebuilds derived files and never edits records.
 
 <details>
 <summary><strong>Using Codex or Cursor</strong></summary>
@@ -124,6 +135,22 @@ Keep the pinned `--command` so every contributor runs the same package.
 </details>
 
 <details>
+<summary><strong>Bringing an existing changelog</strong></summary>
+
+Copy a folder of Markdown changelogs into Ledger records. Preview it first:
+
+```bash
+npx ledger migrate changelog docs/changelog --dry-run
+npx ledger migrate changelog docs/changelog
+```
+
+The original files stay where they are. To point `docs/changelog/...` paths in
+your docs at the new records, add `--rewrite-docs` to the second command. Run
+it once: a second run imports the same files again.
+
+</details>
+
+<details>
 <summary><strong>Working without hooks</strong></summary>
 
 Create a receipt from your diff:
@@ -133,10 +160,13 @@ npx ledger new "Add jitter to webhook retries" --from-diff --area billing
 ```
 
 Open the generated Markdown and fill in the summary, why, changed files,
-invariants, verification, and docs impact. Then check it:
+invariants, verification, and docs impact. `ledger update` can do the same
+from a script or an agent, for example with `--section "Why=..."`. Then check
+the receipt and mark it landed:
 
 ```bash
 npx ledger ready
+npx ledger update 0001 --status landed
 npx ledger ci
 ```
 
@@ -152,6 +182,10 @@ with what the previous one learned.
 A receipt connects a change to its files, symbols, decisions, and docs. It
 records what must stay true and how the work was verified. Hooks draft the
 structure from the diff; the agent or author supplies the explanation.
+
+Drafts name the symbols a diff touched in TypeScript, JavaScript, Go, Rust,
+Python, and Swift, plus Markdown headings. With the `typescript` package
+installed, TypeScript and JavaScript use its parser instead of pattern matching.
 
 Before editing a file, ask for its context:
 
@@ -183,6 +217,25 @@ not run this readiness check.
 
 The [architecture guide](./docs/ARCHITECTURE.md) covers hooks, compaction,
 session expiry, and verification evidence.
+
+</details>
+
+<details>
+<summary><strong>Record decisions, future work, and notes</strong></summary>
+
+Receipts are one kind of record. The others use the same Markdown and show up
+in the same packets, search, and reader.
+
+| Record | Command |
+| --- | --- |
+| A choice that should guide later work | `ledger decision new "Cap webhook retries at five" --area billing` |
+| Work to do later | `ledger backlog new "Add jitter to retries" --area billing` |
+| A receipt that starts from that backlog item | `ledger promote B001 --from-diff` |
+| Something learned while working | `ledger session note "The queue timeout is 90 seconds"` |
+| A product finding | `ledger feedback "Retry docs are hard to find" --area docs` |
+
+Hooks start a session for the agent. Without them, run `ledger session start`
+before the first note.
 
 </details>
 
@@ -279,12 +332,14 @@ Move from the shape of a project to the evidence behind a single change.
 <a href="https://kylebegeman.github.io/ledger/?view=records&record=0133"><img src="./assets/readme/records.png" alt="The Records view with a receipt open beside the history, showing its rationale and verification."></a>
 
 Follow a file or symbol to every record that names it. Open linked decisions
-and backlinks, expand the relationship map, or copy a record link and its
+and backlinks, expand the relationship map, or copy a record's link, path, and
 `ledger packet` command. The command palette finds records, files, symbols,
-and areas without leaving the keyboard.
+and areas without leaving the keyboard. When you return, records that changed
+since your last visit are marked.
 
 **Keyboard:** `/` search · `⌘K` / `Ctrl+K` palette · `j` / `k` move ·
-`o` open · `[` / `]` previous / next · `?` all shortcuts.
+`o` open · `[` / `]` previous / next · `g` then `o` / `r` / `t` switch views ·
+`?` all shortcuts.
 
 <details>
 <summary><strong>Still views: overview, timeline, and command palette</strong></summary>
@@ -321,6 +376,19 @@ versions and their Public Notes, with internal paths, symbols, and invariants
 removed. The full reader includes the repository's internal records.
 
 <a href="https://kylebegeman.github.io/ledger/changelog/"><img src="./assets/readme/changelog.png" alt="The public changelog, with a version index beside the release notes."></a>
+
+Released versions come from release records. Collect the receipts that landed
+since the last one:
+
+```bash
+npx ledger unreleased
+npx ledger release v1.2.0 --include-unreleased --assign --status released --write
+```
+
+`--assign` writes the version back to those receipts. Edit the Public Notes in
+`.ledger/releases/v1.2.0.md` for your readers, then render the public profile.
+`npx ledger release notes v1.2.0` prints the same notes for a GitHub Release.
+Tagging and publishing your package stay in your own release process.
 
 The [publishing guide](./docs/PUBLISHING.md) includes GitHub Pages workflows
 and explains `--site-url`. This repository's example is rebuilt from `master`.
@@ -366,46 +434,115 @@ pull requests whose tokens cannot write get a notice instead.
 
 ## For agents and tools
 
-The CLI, library, engine API, and MCP server share the same operations.
-Start with a focused query instead of loading the whole catalog:
+The CLI, the TypeScript library, the local HTTP API, and the MCP server work
+from the same records and the same operations. Start with a focused query
+instead of loading the whole catalog:
 
 | Task | Command |
 | --- | --- |
 | Understand a file | `ledger packet src/billing/webhooks.ts --budget 1200` |
 | Find context by topic | `ledger search-packet "webhook retries" --budget 1600` |
+| List matching records | `ledger query --symbol retryDelayMs` |
 | Review a change set | `ledger context --base origin/master --head HEAD` |
 | Resolve a conflict | `ledger conflict src/billing/webhooks.ts` |
 | Find stale references | `ledger stale --check` |
 | Record verification evidence | `ledger verify --run` |
+| Finish or correct a record | `ledger update 0001 --section "Why=..."` |
 
 Use your configured Ledger command, such as `npx ledger`, for the examples
 above. Retrieval and check commands accept `--json` for structured results.
+`verify --run` executes only commands on the allowlist in `.ledger/config.yaml`.
 
-- **MCP:** `ledger mcp` over stdio, or `/mcp` on `ledger serve --api`.
-  Clients confirm record-writing tools before they write.
-- **Local engine:** `ledger serve --api` adds a JSON API, live events, and
-  browser reloads when records change.
+- **MCP:** `ledger mcp` over stdio, or `/mcp` on `ledger serve --api`. It offers
+  packets, search, and checks, and tools that create or update records. Those
+  ask the user to confirm, and write nothing otherwise.
+- **Local server:** `ledger serve --api` adds a JSON API and live events. Open
+  readers reload when records change and catch up after the server restarts.
+  CLI commands use its warm cache while it runs.
 - **TypeScript:** import library operations or `connectLedgerClient` from
   `@kylebegeman/ledger`. The [API guide](./docs/API.md) covers the typed client
   and stability rules.
 
 ## Inside your own application
 
-Applications that host projects can embed Ledger instead of installing it in
-each repository. An embedded Ledger records activity in one local file, turns
-it into receipts without calling a model, syncs between computers, and briefs
-agents before they start:
+An application that hosts projects can embed Ledger instead of installing it in
+each repository. It records activity as it happens, turns it into receipts
+without calling a model, and briefs an agent before the next change. History
+lives in storage you choose, and nothing is written into the project.
 
 ```ts
 import { openLedger, openSqliteStore } from "@kylebegeman/ledger/engine";
+import { consolidateSession, LedgerRecorder } from "@kylebegeman/ledger/capture";
 import { buildBriefing } from "@kylebegeman/ledger/context";
 
 const ledger = await openLedger({ store: openSqliteStore({ path: "history.sqlite" }) });
+const recorder = new LedgerRecorder(ledger, {
+  origin: { actor: { kind: "agent", provider: "claude" }, session: "session-1", run: "run-1" },
+});
+
+// Record the work as it happens, then turn it into a receipt.
+await recorder.request("Retry failed uploads");
+await recorder.edit({ files: [{ path: "src/upload.ts", kind: "modified" }] });
+await recorder.explain({
+  invariants: ["A retry never waits longer than 60 seconds"],
+  failedApproaches: ["Retrying inside the request timed out behind the proxy"],
+});
+await recorder.command({ text: "npm test", exitCode: 0 });
+await consolidateSession(ledger, { session: "session-1" });
+
+// Later, brief whoever touches the file next.
 const { text } = await buildBriefing(ledger, { task: "Resume uploads", files: ["src/upload.ts"] });
 ```
 
-[Embedded Ledger](./docs/EMBEDDED.md) covers capture, sync, erasure, and what the
-history can and cannot promise.
+The briefing names the record behind every line:
+
+```text
+Must stay true:
+- A retry never waits longer than 60 seconds [R1]
+
+Tried before, did not work:
+- Retrying inside the request timed out behind the proxy [R1]
+
+How this was checked:
+- `npm test` passed [R1]
+
+Related changes:
+- Retry failed uploads [R1]
+```
+
+| Import from `@kylebegeman/ledger` | Use it to |
+| --- | --- |
+| `/engine` | Open a history in SQLite, a plain-text file, or memory, and set how long activity is kept |
+| `/capture` | Record requests, edits, commands, and commits, redact credentials it recognizes, and write receipts |
+| `/sync` | Share one history between computers over your own transport, with offline edits merged by field |
+| `/context` | Build briefings, handoffs, reviews, and changelogs from sourced records |
+| `/repository` | Import a repository's Markdown records and export them again |
+
+The SQLite store needs Node 22.16 or newer; the file store works on any
+supported version. Your application supplies the network, sign-in, and
+permissions.
+
+<details>
+<summary><strong>Inspect, move, and sync a history from the command line</strong></summary>
+
+`ledger memory` works on the same files, without the application that wrote them:
+
+```bash
+export LEDGER_STORE=history.sqlite
+npx ledger memory status
+npx ledger memory brief "Resume uploads" --file src/upload.ts
+npx ledger memory search uploads
+npx ledger memory handoff
+npx ledger memory sync --with /Volumes/Shared/history.sqlite
+npx ledger memory import             # this repository's Markdown records
+npx ledger memory export --markdown ./ledger-export
+```
+
+</details>
+
+The [embedding guide](./docs/EMBEDDED.md) covers sync hosts, erasing, retention,
+and the limits: redaction cannot recognize every secret, and edits overwritten
+while nothing was recording cannot be recovered.
 
 ## Documentation
 
@@ -413,10 +550,10 @@ history can and cannot promise.
 | --- | --- |
 | [Product](./docs/PRODUCT.md): purpose and workflows | [Architecture](./docs/ARCHITECTURE.md): hooks, engine, cache, and reader |
 | [Command reference](./docs/COMMANDS.md): usage and flags | [API](./docs/API.md): library and typed engine client |
-| [Schema](./docs/SCHEMA.md): records and configuration | [Docs relationship](./docs/DOCS_RELATIONSHIP.md): what stays in `docs/` |
-| [Publishing](./docs/PUBLISHING.md): reader, changelog, and feed | [Security](./SECURITY.md): reporting issues and server exposure |
-| [Contributing](./CONTRIBUTING.md): development and visual assets | [Roadmap](./docs/ROADMAP.md): planned work |
-| [Embedded Ledger](./docs/EMBEDDED.md): history inside your application | |
+| [Schema](./docs/SCHEMA.md): records and configuration | [Embedded Ledger](./docs/EMBEDDED.md): history inside your application |
+| [Publishing](./docs/PUBLISHING.md): reader, changelog, and feed | [Docs relationship](./docs/DOCS_RELATIONSHIP.md): what stays in `docs/` |
+| [Contributing](./CONTRIBUTING.md): development and visual assets | [Security](./SECURITY.md): reporting issues and server exposure |
+| [Roadmap](./docs/ROADMAP.md): planned work | [Release process](./docs/RELEASE_PREP.md): how Ledger itself ships |
 
 Change entries, decisions, backlog items, product notes, releases, and session
 records all live in `.ledger/`. Commit those sources with your code;
@@ -431,7 +568,7 @@ npm run ci
 ```
 
 This repository uses Ledger to document its own development. Browse the
-[receipts](./.ledger/entries), read the [release process](./docs/RELEASE_PREP.md),
-or open the [live example](https://kylebegeman.github.io/ledger/).
+[receipts](./.ledger/entries) or open the
+[live example](https://kylebegeman.github.io/ledger/).
 
 <p align="center"><a href="./LICENSE">MIT licensed</a> · Markdown in your repository. Context for the next change.</p>
